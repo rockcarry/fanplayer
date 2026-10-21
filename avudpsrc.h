@@ -22,6 +22,11 @@ typedef struct AVUDPSRC AVUDPSRC;
 AVUDPSRC* avudpsrc_open (const char *url, int bufsize);
 void      avudpsrc_close(AVUDPSRC **psrc);
 
+// 打断：置 closed 并唤醒环形缓冲的等待者，让阻塞中的 io_read 立刻返回 EOF，
+// 不必等到 timeout（默认 10s）。关播放器时先调它再 join demux 线程。
+// 线程安全、可重复调用；调过之后这个 src 只能 close，不能再用。
+void      avudpsrc_abort(AVUDPSRC *src);
+
 // 给 avformat 用的自定义输入流：pb 属于 src，close 时统一释放
 AVIOContext* avudpsrc_pb(AVUDPSRC *src);
 

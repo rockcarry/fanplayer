@@ -91,6 +91,7 @@ typedef struct {
     int      use_avio;             // w  use avio
     uint8_t *avio_buf;             // avio buffer
     void    *avudpsrc;             // avudp 拉流源（avudp:// 时非 NULL）
+    int      io_abort;             // w  关闭中：让阻塞在 io_read 里的拉流源立刻返回 EOF（由 lock 保护）
 
     char         hwdec_str[32];
     int          hwdec_type;
@@ -266,7 +267,14 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     if (player->vcodec_context  ) avcodec_free_context(&player->vcodec_context  );
     if (player->avformat_context) avformat_close_input(&player->avformat_context);
     if (player->hwdec_devctx    ) av_buffer_unref     (&player->hwdec_devctx    );
-    if (player->avudpsrc        ) avudpsrc_close((AVUDPSRC**)&player->avudpsrc  );
+    // avudpsrc 可能正被 player_state() 的 abort 访问（关窗打断阻塞的 io_read）：
+    // 指针的"摘除"在锁内、"关闭"放到锁外，既避免 use-after-free，又不让 avudpsrc_close()
+    // 里的阻塞（avudp_exit 等回调线程退出）压在 player->lock 上
+    pthread_mutex_lock(&player->lock);
+    AVUDPSRC *oldsrc = player->avudpsrc;
+    player->avudpsrc = NULL;
+    pthread_mutex_unlock(&player->lock);
+    if (oldsrc) avudpsrc_close(&oldsrc); // close 内部会置 closed，阻塞中的 io_read 立刻返回 EOF
     if (!prepare) return 0;
 
     // open input file
@@ -293,8 +301,14 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     if (  strncmp(player->url, "avudp://" , 8) == 0
        || strncmp(player->url, "avudps://", 9) == 0
        || strncmp(player->url, "avudpc://", 9) == 0) {
-        player->avudpsrc = avudpsrc_open(player->url, player->use_avio);
-        if (!player->avudpsrc) { av_log(NULL, AV_LOG_ERROR, "failed to open avudp url: %s !\n", player->url); goto done; }
+        // 锁外把源建好，锁内只挂指针；若这期间播放器已被关掉（io_abort），
+        // 新挂上的源也立刻哑掉，别让后面的 avformat_open_input 再等一个 timeout
+        AVUDPSRC *src = avudpsrc_open(player->url, player->use_avio);
+        if (!src) { av_log(NULL, AV_LOG_ERROR, "failed to open avudp url: %s !\n", player->url); goto done; }
+        pthread_mutex_lock(&player->lock);
+        player->avudpsrc = src;
+        if (player->io_abort) avudpsrc_abort(src);
+        pthread_mutex_unlock(&player->lock);
         av_log(NULL, AV_LOG_INFO, "avudp source opened: %s\n", player->url);
     }
 
@@ -366,7 +380,18 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
 done:
     // send player init message
     player_send_message(player, ret == 0 ? PLAYER_OPEN_SUCCESS : PLAYER_OPEN_FAILED, NULL, 0);
-    if (ret == 0 && player->open_autoplay) player_set(player, PLAYER_KEY_STATE, (void*)1);
+    if (ret == 0 && player->open_autoplay) {
+        // 本函数是在 demux 线程里跑的（handle_fseek_or_reconnect / 线程退出），
+        // 不能在这里重入 player_state(1)：那会 pthread_create 并把 avdemux_thread
+        // 句柄覆盖成新线程（而自己这条还活着），还会从线程内部改状态。
+        // 此时只做"起播"里安全的那部分：清暂停/seek 等标志让解码线程继续跑 + reset render
+        if (pthread_equal(pthread_self(), player->avdemux_thread)) {
+            player_update_status(player, -1, 0);
+            render_set(player->ffrender, "i_reset", (void*)-1);
+        } else {
+            player_set(player, PLAYER_KEY_STATE, (void*)1);
+        }
+    }
     return ret;
 }
 
@@ -546,15 +571,35 @@ static void player_state(void *ctx, int state)
 {
     if (!ctx) return;
     PLAYER *player = ctx;
-    pthread_mutex_lock(&player->lock);
-    switch (state) {
-    case 0: case 4:
+
+    if (state == 0 || state == 4) { // 0 = close, 4 = close then reopen
+        // 1) 一次加锁完成：先打断可能正阻塞在 io_read 里的拉流源（avudp 的读回调要等
+        //    timeout_ms 才返回 EOF，不打断的话 close 会被拖住最长一个 timeout，默认 10s），
+        //    再置 PS_CLOSE 让工作线程退出。io_abort 覆盖"刚好在重连、avudpsrc 还没挂上"
+        //    的时间窗，见 player_prepare_or_free()
+        pthread_mutex_lock(&player->lock);
+        player->io_abort = 1;
+        if (player->avudpsrc) avudpsrc_abort((AVUDPSRC*)player->avudpsrc);
         player->status = PS_CLOSE;
+        pthread_mutex_unlock(&player->lock);
+
+        // 2) join 必须放在锁外：工作线程退出路径会调 player_update_status() 拿同一把 lock，
+        //    持锁 join 一旦撞上就是死锁
         if (player->adecode_thread) { pthread_join(player->adecode_thread, NULL); player->adecode_thread = (pthread_t)NULL; } // wait audio decoding thread exit
         if (player->vdecode_thread) { pthread_join(player->vdecode_thread, NULL); player->vdecode_thread = (pthread_t)NULL; } // wait video decoding thread exit
         if (player->avdemux_thread) { pthread_join(player->avdemux_thread, NULL); player->avdemux_thread = (pthread_t)NULL; } // wait avdemux thread exit
+
+        pthread_mutex_lock(&player->lock);
         player->status = 0;
-        if (state == 0) break;
+        pthread_mutex_unlock(&player->lock);
+
+        if (state == 0) return;
+        state = 1; // 4 = 关闭后重开
+    }
+
+    pthread_mutex_lock(&player->lock);
+    player->io_abort = 0; // 重新起播前清掉 abort 标记
+    switch (state) {
     case 1:
         if (!player->avdemux_thread) pthread_create(&player->avdemux_thread, NULL, av_demux_thread_proc    , player);
         if (!player->adecode_thread) pthread_create(&player->adecode_thread, NULL, audio_decode_thread_proc, player);

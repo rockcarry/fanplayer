@@ -644,6 +644,15 @@ fail:
     return NULL;
 }
 
+void avudpsrc_abort(AVUDPSRC *s)
+{
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    s->closed = 1;                     // io_read / ring_push 看到就退出
+    pthread_cond_broadcast(&s->cond);  // 叫醒正等缓冲空间的 mux 写者
+    pthread_mutex_unlock(&s->lock);
+}
+
 void avudpsrc_close(AVUDPSRC **psrc)
 {
     AVUDPSRC *s = psrc ? *psrc : NULL;
