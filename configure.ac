@@ -64,6 +64,19 @@ AC_MSG_NOTICE("using libavformat version $LIBAVFORMAT_VERSION")
 CFLAGS="$CFLAGS `$PKG_CONFIG libavformat --cflags`"
 LDFLAGS="$LDFLAGS `$PKG_CONFIG libavformat --libs`"
 
+# avudp 拉流源（avudp://）+ FLV muxer（libffhttpd 的 flvmuxer）
+PKG_CHECK_MODULES(LIBAVUDP, [libavudp >= 1.0.0])
+LIBAVUDP_VERSION=`$PKG_CONFIG libavudp --modversion`
+AC_MSG_NOTICE("using avudp version $LIBAVUDP_VERSION")
+CFLAGS="$CFLAGS `$PKG_CONFIG libavudp --cflags`"
+LDFLAGS="$LDFLAGS `$PKG_CONFIG libavudp --libs`"
+
+PKG_CHECK_MODULES(LIBFFHTTPD, [libffhttpd >= v2.0.0])
+LIBFFHTTPD_VERSION=`$PKG_CONFIG libffhttpd --modversion`
+AC_MSG_NOTICE("using libffhttpd version $LIBFFHTTPD_VERSION")
+CFLAGS="$CFLAGS `$PKG_CONFIG libffhttpd --cflags`"
+LDFLAGS="$LDFLAGS `$PKG_CONFIG libffhttpd --libs`"
+
 # Checks for host enviroment
 AC_CANONICAL_HOST
 case $host_os in

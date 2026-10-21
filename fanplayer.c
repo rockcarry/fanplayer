@@ -8,6 +8,7 @@
 #include "pktqueue.h"
 #include "recorder.h"
 #include "ffrender.h"
+#include "avudpsrc.h"
 #include "fanplayer.h"
 
 #include "libavutil/avutil.h"
@@ -89,6 +90,7 @@ typedef struct {
 
     int      use_avio;             // w  use avio
     uint8_t *avio_buf;             // avio buffer
+    void    *avudpsrc;             // avudp 拉流源（avudp:// 时非 NULL）
 
     char         hwdec_str[32];
     int          hwdec_type;
@@ -264,6 +266,7 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     if (player->vcodec_context  ) avcodec_free_context(&player->vcodec_context  );
     if (player->avformat_context) avformat_close_input(&player->avformat_context);
     if (player->hwdec_devctx    ) av_buffer_unref     (&player->hwdec_devctx    );
+    if (player->avudpsrc        ) avudpsrc_close((AVUDPSRC**)&player->avudpsrc  );
     if (!prepare) return 0;
 
     // open input file
@@ -286,6 +289,15 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
         av_dict_set(&opts, "framerate" , frate, 0);
     }
 
+    // avudp：先建收流源（内部已经在 mux FLV 了），再让 avformat 从它的 avio 里读
+    if (  strncmp(player->url, "avudp://" , 8) == 0
+       || strncmp(player->url, "avudps://", 9) == 0
+       || strncmp(player->url, "avudpc://", 9) == 0) {
+        player->avudpsrc = avudpsrc_open(player->url, player->use_avio);
+        if (!player->avudpsrc) { av_log(NULL, AV_LOG_ERROR, "failed to open avudp url: %s !\n", player->url); goto done; }
+        av_log(NULL, AV_LOG_INFO, "avudp source opened: %s\n", player->url);
+    }
+
     while (1) {
         // allocate avformat_context
         if (!(player->avformat_context = avformat_alloc_context())) goto done;
@@ -299,7 +311,15 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
         player->read_timelast = av_gettime_relative();
         player->read_timeout  = player->init_timeout ? player->init_timeout * 1000 : -1;
 
-        if (player->use_avio) {
+        if (player->avudpsrc) {
+            // pb 归 avudpsrc 所有 ⇒ 必须打 CUSTOM_IO，否则 avformat_close_input 会把它 free 掉
+            player->avformat_context->pb     = avudpsrc_pb((AVUDPSRC*)player->avudpsrc);
+            player->avformat_context->flags |= AVFMT_FLAG_CUSTOM_IO;
+            player->read_timeout = -1; // 直播流：空闲不该判 EOF（断流由 avio 读回调自己返回 EOF）
+        }
+        // avudp 模式下 pb 由 avudpsrc 提供，i_use_avio 已经换算成它的环形缓冲大小，
+        // 这里不能再覆盖成"外部 avio 回调"，否则 avudp 的数据源就被换掉了
+        if (player->use_avio && !player->avudpsrc) {
             player->avformat_context->pb = avio_alloc_context(player->avio_buf, player->use_avio, 0, NULL, avio_read_callback, NULL, avio_seek_callback);
             player->avformat_context->pb->opaque = player;
         }
@@ -553,10 +573,19 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
 {
     if (!params) return NULL;
     char strval[256] = "";
-    int use_avio = atoi(parse_params(params, "i_use_avio", strval, sizeof(strval)) ? strval : "0");
+    char url[PATH_MAX] = "";
+    int  use_avio, is_avudp;
+
+    parse_params(params, "s_url", url, sizeof(url));
+    // avudp:// 的 pb 由 avudpsrc 提供，环形缓冲也由它按 i_use_avio 自己申请，
+    // 这里再跟在 PLAYER 后面留一份纯属浪费（i_use_avio 动辄几 MB）
+    is_avudp = (strncmp(url, "avudp://" , 8) == 0) ||
+               (strncmp(url, "avudps://", 9) == 0) ||
+               (strncmp(url, "avudpc://", 9) == 0);
+    use_avio = atoi(parse_params(params, "i_use_avio", strval, sizeof(strval)) ? strval : "0");
     use_avio = ALIGN(use_avio, 256);
 
-    PLAYER *player = (PLAYER*)calloc(1, sizeof(PLAYER) + use_avio);
+    PLAYER *player = (PLAYER*)calloc(1, sizeof(PLAYER) + (is_avudp ? 0 : use_avio));
     if (!player) return NULL;
 
     player->callback = callback ? callback : player_callback;
@@ -574,9 +603,9 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     player->auto_reconnect   = atoi(parse_params(params, "i_auto_reconnect"    , strval, sizeof(strval)) ? strval : "0");
     player->rtsp_transport   = atoi(parse_params(params, "i_rtsp_transport"    , strval, sizeof(strval)) ? strval : "0");
     player->use_avio         = use_avio;
-    player->avio_buf         = (uint8_t*)(player + 1);
+    player->avio_buf         = is_avudp ? NULL : (uint8_t*)(player + 1);
     parse_params(params, "s_hwdec_name", player->hwdec_str, sizeof(player->hwdec_str));
-    parse_params(params, "s_url"       , player->url      , sizeof(player->url      ));
+    snprintf(player->url, sizeof(player->url), "%s", url);
 
     // init network
     avformat_network_init();
