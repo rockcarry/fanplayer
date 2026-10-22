@@ -91,7 +91,6 @@ typedef struct {
     int      use_avio;             // w  use avio
     uint8_t *avio_buf;             // avio buffer
     void    *avudpsrc;             // avudp 拉流源（avudp:// 时非 NULL）
-    int      io_abort;             // w  关闭中：让阻塞在 io_read 里的拉流源立刻返回 EOF（由 lock 保护）
 
     char         hwdec_str[32];
     int          hwdec_type;
@@ -267,14 +266,7 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     if (player->vcodec_context  ) avcodec_free_context(&player->vcodec_context  );
     if (player->avformat_context) avformat_close_input(&player->avformat_context);
     if (player->hwdec_devctx    ) av_buffer_unref     (&player->hwdec_devctx    );
-    // avudpsrc 可能正被 player_state() 的 abort 访问（关窗打断阻塞的 io_read）：
-    // 指针的"摘除"在锁内、"关闭"放到锁外，既避免 use-after-free，又不让 avudpsrc_close()
-    // 里的阻塞（avudp_exit 等回调线程退出）压在 player->lock 上
-    pthread_mutex_lock(&player->lock);
-    AVUDPSRC *oldsrc = player->avudpsrc;
-    player->avudpsrc = NULL;
-    pthread_mutex_unlock(&player->lock);
-    if (oldsrc) avudpsrc_close(&oldsrc); // close 内部会置 closed，阻塞中的 io_read 立刻返回 EOF
+    if (player->avudpsrc        ) avudpsrc_close  ((AVUDPSRC**)&player->avudpsrc);
     if (!prepare) return 0;
 
     // open input file
@@ -298,18 +290,9 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     }
 
     // avudp：先建收流源（内部已经在 mux FLV 了），再让 avformat 从它的 avio 里读
-    if (  strncmp(player->url, "avudp://" , 8) == 0
-       || strncmp(player->url, "avudps://", 9) == 0
-       || strncmp(player->url, "avudpc://", 9) == 0) {
-        // 锁外把源建好，锁内只挂指针；若这期间播放器已被关掉（io_abort），
-        // 新挂上的源也立刻哑掉，别让后面的 avformat_open_input 再等一个 timeout
-        AVUDPSRC *src = avudpsrc_open(player->url, player->use_avio);
-        if (!src) { av_log(NULL, AV_LOG_ERROR, "failed to open avudp url: %s !\n", player->url); goto done; }
-        pthread_mutex_lock(&player->lock);
-        player->avudpsrc = src;
-        if (player->io_abort) avudpsrc_abort(src);
-        pthread_mutex_unlock(&player->lock);
-        av_log(NULL, AV_LOG_INFO, "avudp source opened: %s\n", player->url);
+    if (strncmp(player->url, "avudp://", 8) == 0) {
+        if (player->avio_buf ) player->avudpsrc = avudpsrc_open(player->url, player->avio_buf + AVUDP_DEF_AVIO_SIZE, player->use_avio - AVUDP_DEF_AVIO_SIZE);
+        if (!player->avudpsrc) { av_log(NULL, AV_LOG_ERROR, "failed to open avudp url: %s !\n", player->url); goto done; }
     }
 
     while (1) {
@@ -325,17 +308,12 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
         player->read_timelast = av_gettime_relative();
         player->read_timeout  = player->init_timeout ? player->init_timeout * 1000 : -1;
 
-        if (player->avudpsrc) {
-            // pb 归 avudpsrc 所有 ⇒ 必须打 CUSTOM_IO，否则 avformat_close_input 会把它 free 掉
-            player->avformat_context->pb     = avudpsrc_pb((AVUDPSRC*)player->avudpsrc);
-            player->avformat_context->flags |= AVFMT_FLAG_CUSTOM_IO;
-            player->read_timeout = -1; // 直播流：空闲不该判 EOF（断流由 avio 读回调自己返回 EOF）
-        }
-        // avudp 模式下 pb 由 avudpsrc 提供，i_use_avio 已经换算成它的环形缓冲大小，
-        // 这里不能再覆盖成"外部 avio 回调"，否则 avudp 的数据源就被换掉了
-        if (player->use_avio && !player->avudpsrc) {
-            player->avformat_context->pb = avio_alloc_context(player->avio_buf, player->use_avio, 0, NULL, avio_read_callback, NULL, avio_seek_callback);
-            player->avformat_context->pb->opaque = player;
+        if (player->use_avio) {
+            int   avio_len = player->avudpsrc ? AVUDP_DEF_AVIO_SIZE   : player->use_avio;
+            void *read_cb  = player->avudpsrc ? avudpsrc_avio_read_cb : avio_read_callback;
+            void *seek_cb  = player->avudpsrc ? NULL                  : avio_seek_callback;
+            player->avformat_context->pb = avio_alloc_context(player->avio_buf, avio_len, 0, NULL, read_cb, NULL, seek_cb);
+            player->avformat_context->pb->opaque = player->avudpsrc ? player->avudpsrc : player;
         }
         if (avformat_open_input(&player->avformat_context, player->url, NULL, &opts) != 0) { // if failed, no need call avformat_free_context
             av_usleep(100 * 1000);
@@ -381,10 +359,6 @@ done:
     // send player init message
     player_send_message(player, ret == 0 ? PLAYER_OPEN_SUCCESS : PLAYER_OPEN_FAILED, NULL, 0);
     if (ret == 0 && player->open_autoplay) {
-        // 本函数是在 demux 线程里跑的（handle_fseek_or_reconnect / 线程退出），
-        // 不能在这里重入 player_state(1)：那会 pthread_create 并把 avdemux_thread
-        // 句柄覆盖成新线程（而自己这条还活着），还会从线程内部改状态。
-        // 此时只做"起播"里安全的那部分：清暂停/seek 等标志让解码线程继续跑 + reset render
         if (pthread_equal(pthread_self(), player->avdemux_thread)) {
             player_update_status(player, -1, 0);
             render_set(player->ffrender, "i_reset", (void*)-1);
@@ -534,6 +508,10 @@ static void* av_demux_thread_proc(void *param)
     PLAYER   *player = (PLAYER*)param;
     AVPacket *packet = NULL;
     player->pktqueue = pktqueue_create(0);
+
+    if (!player->adecode_thread) pthread_create(&player->adecode_thread, NULL, audio_decode_thread_proc, player);
+    if (!player->vdecode_thread) pthread_create(&player->vdecode_thread, NULL, video_decode_thread_proc, player);
+
     while (!(player->status & PS_CLOSE)) {
         if (handle_fseek_or_reconnect(player) != 0) {
             if (!player->auto_reconnect) break;
@@ -561,7 +539,11 @@ static void* av_demux_thread_proc(void *param)
             else                                                    pktqueue_release_packet(player->pktqueue, packet); // other
         }
     }
+
+    if (player->adecode_thread) { pthread_join(player->adecode_thread, NULL); player->adecode_thread = (pthread_t)NULL; } // wait audio decoding thread exit
+    if (player->vdecode_thread) { pthread_join(player->vdecode_thread, NULL); player->vdecode_thread = (pthread_t)NULL; } // wait video decoding thread exit
     player_prepare_or_free(player, 0);
+
     recorder_free   (player->recorder); player->recorder = NULL;
     pktqueue_destroy(player->pktqueue); player->pktqueue = NULL;
     return NULL;
@@ -571,39 +553,16 @@ static void player_state(void *ctx, int state)
 {
     if (!ctx) return;
     PLAYER *player = ctx;
-
-    if (state == 0 || state == 4) { // 0 = close, 4 = close then reopen
-        // 1) 一次加锁完成：先打断可能正阻塞在 io_read 里的拉流源（avudp 的读回调要等
-        //    timeout_ms 才返回 EOF，不打断的话 close 会被拖住最长一个 timeout，默认 10s），
-        //    再置 PS_CLOSE 让工作线程退出。io_abort 覆盖"刚好在重连、avudpsrc 还没挂上"
-        //    的时间窗，见 player_prepare_or_free()
-        pthread_mutex_lock(&player->lock);
-        player->io_abort = 1;
-        if (player->avudpsrc) avudpsrc_abort((AVUDPSRC*)player->avudpsrc);
-        player->status = PS_CLOSE;
-        pthread_mutex_unlock(&player->lock);
-
-        // 2) join 必须放在锁外：工作线程退出路径会调 player_update_status() 拿同一把 lock，
-        //    持锁 join 一旦撞上就是死锁
-        if (player->adecode_thread) { pthread_join(player->adecode_thread, NULL); player->adecode_thread = (pthread_t)NULL; } // wait audio decoding thread exit
-        if (player->vdecode_thread) { pthread_join(player->vdecode_thread, NULL); player->vdecode_thread = (pthread_t)NULL; } // wait video decoding thread exit
-        if (player->avdemux_thread) { pthread_join(player->avdemux_thread, NULL); player->avdemux_thread = (pthread_t)NULL; } // wait avdemux thread exit
-
-        pthread_mutex_lock(&player->lock);
-        player->status = 0;
-        pthread_mutex_unlock(&player->lock);
-
-        if (state == 0) return;
-        state = 1; // 4 = 关闭后重开
-    }
-
     pthread_mutex_lock(&player->lock);
-    player->io_abort = 0; // 重新起播前清掉 abort 标记
     switch (state) {
+    case 0: case 4:
+        avudpsrc_abort(player->avudpsrc);
+        player->status = PS_CLOSE;
+        if (player->avdemux_thread) { pthread_join(player->avdemux_thread, NULL); player->avdemux_thread = (pthread_t)NULL; } // wait avdemux thread exit
+        player->status = 0;
+        if (state == 0) break;
     case 1:
         if (!player->avdemux_thread) pthread_create(&player->avdemux_thread, NULL, av_demux_thread_proc    , player);
-        if (!player->adecode_thread) pthread_create(&player->adecode_thread, NULL, audio_decode_thread_proc, player);
-        if (!player->vdecode_thread) pthread_create(&player->vdecode_thread, NULL, video_decode_thread_proc, player);
         render_set(player->ffrender, "i_reset", (void*)-1);
         player->status &= PS_CLOSE;
         break;
@@ -618,19 +577,10 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
 {
     if (!params) return NULL;
     char strval[256] = "";
-    char url[PATH_MAX] = "";
-    int  use_avio, is_avudp;
-
-    parse_params(params, "s_url", url, sizeof(url));
-    // avudp:// 的 pb 由 avudpsrc 提供，环形缓冲也由它按 i_use_avio 自己申请，
-    // 这里再跟在 PLAYER 后面留一份纯属浪费（i_use_avio 动辄几 MB）
-    is_avudp = (strncmp(url, "avudp://" , 8) == 0) ||
-               (strncmp(url, "avudps://", 9) == 0) ||
-               (strncmp(url, "avudpc://", 9) == 0);
-    use_avio = atoi(parse_params(params, "i_use_avio", strval, sizeof(strval)) ? strval : "0");
+    int use_avio = atoi(parse_params(params, "i_use_avio", strval, sizeof(strval)) ? strval : "0");
     use_avio = ALIGN(use_avio, 256);
 
-    PLAYER *player = (PLAYER*)calloc(1, sizeof(PLAYER) + (is_avudp ? 0 : use_avio));
+    PLAYER *player = (PLAYER*)calloc(1, sizeof(PLAYER) + use_avio);
     if (!player) return NULL;
 
     player->callback = callback ? callback : player_callback;
@@ -648,9 +598,9 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     player->auto_reconnect   = atoi(parse_params(params, "i_auto_reconnect"    , strval, sizeof(strval)) ? strval : "0");
     player->rtsp_transport   = atoi(parse_params(params, "i_rtsp_transport"    , strval, sizeof(strval)) ? strval : "0");
     player->use_avio         = use_avio;
-    player->avio_buf         = is_avudp ? NULL : (uint8_t*)(player + 1);
+    player->avio_buf         = (uint8_t*)(player + 1);
     parse_params(params, "s_hwdec_name", player->hwdec_str, sizeof(player->hwdec_str));
-    snprintf(player->url, sizeof(player->url), "%s", url);
+    parse_params(params, "s_url"       , player->url      , sizeof(player->url      ));
 
     // init network
     avformat_network_init();
