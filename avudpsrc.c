@@ -372,7 +372,7 @@ static void copy_token(char *dst, int dlen, const char *src)
     snprintf(dst, (size_t)dlen, "%.*s", dlen - 1, src ? src : "");
 }
 
-// URL 只给"怎么连"：host:port、timeout、mcast_if。
+// URL 只给"怎么连"：host:port、mcast_if、key。
 // 编解码/帧率/采样率/声道全部来自 meta 流的 SDP；环形缓冲大小由 avudpsrc_open() 的参数给。
 static int parse_url(const char *url, char *host, int hlen, int *port,
                      char *mcast_if, int mlen, char *key, int klen)

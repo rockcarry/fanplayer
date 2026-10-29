@@ -61,6 +61,18 @@ enum {
 // "i_rtsp_transport  : ?\n"   0 - auto, 1 - udp, 2 - tcp
 // "s_hwdec_name      : ???\n" if you want to use hw decoding, please set this hwdec name, example: dxva2
 // "s_url             : ???\n" the url to play, note: url should be using utf-8 encoding
+//
+// s_url 支持的形式：
+//   rtsp://、rtmp://、dshow://、http(s)://、本地文件
+//   avudp://<ip>:<port>[,mcast_if:<IP>][,key:<s>] avudp 收流，只认 mcast_if: 和 key:
+//       端口前不给 ip = 只听该端口（收广播）；224~239 按组播 join。
+//       编解码/帧率/声道来自发端 meta 流的 SDP，不用在这里配；key 必须与发端一致。
+//   avudpsonffp2p://local:<uuid>,remote:<uuid>,server:<url>,...   avudp on ffp2p（无 ip:port）
+//   avudpconffp2p://local:<uuid>,remote:<uuid>,server:<url>,...   同上，client 角色主动入会
+//       两者 local:/server: 必填，conffp2p 还要 remote:；p2p 是 1:1，不支持组播。
+// 注意：走 avudp / p2p 时 i_use_avio 必须 >= 131072（128KB）——前 64KB 给 avformat，
+//   剩下的当 FLV 环缓冲，环缓冲 < 64KB 时 avudpsrc_open 返回 NULL（日志 failed to open
+//   avudp url）。默认 i_use_avio = 0，播 avudp/p2p 一定失败。
 void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx);
 void  player_exit(void *ctx);
 
@@ -73,7 +85,7 @@ void  player_dump(void *ctx, char *str, int len, int page);
 #define PLAYER_KEY_VIDEO_WIDTH    ((char*)3)   // get only, get video width
 #define PLAYER_KEY_VIDEO_HEIGHT   ((char*)4)   // get only, get video height
 #define PLAYER_KEY_VERSION        "s_version"  // get only, get fanplayer version string
-#define PLAYER_KEY_URL            "s_url"      // set/get, url to play, note: url should be using utf-8 encoding
+#define PLAYER_KEY_URL            "s_url"      // set/get, url to play, note: url should be using utf-8 encoding, supported forms see "s_url 支持的形式" above
 #define PLAYER_KEY_STATE          "i_state"    // set/get, set: 0 - stop, 1 - start, 2 - pause, 4 - restart, get: 0 - stopped, 1 - running, 2 - paused
 #define PLAYER_KEY_RECFILE        "s_recfile"  // set/get, recording file name, set NULL to stop
 #define PLAYER_KEY_RECORDING      "i_recording"// get only, get is recording or not

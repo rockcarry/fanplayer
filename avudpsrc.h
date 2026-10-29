@@ -14,21 +14,25 @@ extern "C" {
 
 // avudp 拉流源：avudp 收帧 → flv muxer → 字节环形缓冲 → AVIOContext(read_packet) → avformat
 // URL 形式（只描述"怎么连"，编解码信息不从这里来）：
-//   avudp://<ip>:<port>[,timeout:10000][,mcast_if:<本机IP>][,key:<字符串>]
-//   ip 是组播地址时按组播 join，否则只听该端口（绑 0.0.0.0）。
-//   mcast_if 不写 = 自动挑"有默认网关"的网卡（多网卡机器不用手配，探测错了再显式指定）。
-//   key 是载荷加密的预共享密钥：必须和推送端一致，不写 = 不加密（收加密流会一片都收不到）。
+//   avudp://<ip>:<port>[,mcast_if:<本机IP>][,key:<字符串>]   只认 mcast_if: 和 key:
+//     不给 ip 只听该端口（收广播）；ip 是 224~239 按组播 join，否则绑 0.0.0.0。
+//     mcast_if 不写 = 自动探测（多网卡机器探测错了再显式指定）。
+//     key 是载荷加密的预共享密钥，必须和推送端一致（收加密流不给 key ⇒ 一帧都收不到）。
+//   avudpsonffp2p://local:<uuid>,server:<url>,...            avudp on ffp2p，无 ip:port
+//   avudpconffp2p://local:<uuid>,remote:<uuid>,server:<url>,...
+//     p2p 下整条 URL 原样交给 avudp，本文件只追加 stream0/1/2；其余键透传给 ffp2p。
 //
 // 编解码/帧率/采样率/声道全部来自发送端在 stream2（meta，AVUDP_TYPE_META）里随 I 帧
 // 重发的 SDP：收到后按里面的信息初始化 flv muxer，并按"帧率/采样率"推算音视频 pts。
 typedef struct AVUDPSRC AVUDPSRC;
 
-// bufsize：FLV 环形缓冲字节数，<= 0 用默认 2MB，太小按 64KB 兜底（内部按 256 对齐）
+// bufsize：FLV 环形缓冲字节数，必须 >= AVUDP_MIN_BUFF_SIZE - AVUDP_DEF_AVIO_SIZE（64KB），
+// 否则直接返回 NULL；不做默认值、不做对齐，由调用方保证。
 AVUDPSRC* avudpsrc_open (const char *url, void *buffer, int bufsize);
 void      avudpsrc_close(AVUDPSRC **psrc);
 
-// 打断：置 closed 并唤醒环形缓冲的等待者，让阻塞中的 io_read 立刻返回 EOF，
-// 不必等到 timeout（默认 10s）。关播放器时先调它再 join demux 线程。
+// 打断：置 closed 并唤醒环形缓冲的等待者，让阻塞中的 io_read 立刻返回 EOF。
+// 注意 io_read 没有内部超时，会一直阻塞到有数据，所以关播放器时必须先调它再 join 解复用线程。
 // 线程安全、可重复调用；调过之后这个 src 只能 close，不能再用。
 void avudpsrc_abort(AVUDPSRC *src);
 
