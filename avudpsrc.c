@@ -209,12 +209,7 @@ static int is_mcast(const char *ip)
     return a >= 224 && a <= 239;
 }
 
-/* ---------- 本机出口 IP（组播 join 用） ----------
- * URL 里没写 mcast_if 时自动挑一块网卡 join：
- *   1) 有默认网关、状态 up 的网卡
- *   2) 没有默认网关就退化成第一个非回环、非 169.254 的 IPv4
- * 返回 0 = 成功，点分 IP 写进 ip。
- */
+/* ---------- 本机出口 IP（组播 join 用） ---------- */
 static int avudpsrc_ip_usable(uint32_t ip_hostorder)
 {
     uint8_t a = (uint8_t)(ip_hostorder >> 24);
@@ -226,6 +221,49 @@ static int avudpsrc_ip_usable(uint32_t ip_hostorder)
     return 1;
 }
 
+/* ---------- 组播 join 的出口网卡 ----------
+ * 让内核自己算：UDP socket connect 到组播地址只做一次路由查询（不发包），
+ * getsockname 拿到的就是内核给这个组选的出口地址。
+ *
+ * 不能再用"有默认网关的那块网卡"去猜 —— 多网卡机器上（VPN / 隧道 / WSL 镜像网卡等）
+ * 组播的出口常常不是默认网关那块，join 错了就一帧都收不到（实测：发端在 optun
+ * 10.2.3.15 上回环，收端硬 join 到 WLAN 192.168.12.197，delivered=0）。
+ * 返回 0 = 成功，点分 IP 写进 ip。
+ */
+static int avudpsrc_mcast_if(const char *group, int port, char *ip, int len)
+{
+    struct sockaddr_in dst, loc;
+    socklen_t          llen = sizeof(loc);
+    int                r;
+
+#ifdef WIN32
+    SOCKET fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd == INVALID_SOCKET) return -1;
+#else
+    int    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+#endif
+    ip[0] = '\0';
+    memset(&dst, 0, sizeof(dst));
+    memset(&loc, 0, sizeof(loc));
+    dst.sin_family      = AF_INET;
+    dst.sin_port        = htons((unsigned short)(port > 0 ? port : 9));
+    dst.sin_addr.s_addr = inet_addr(group);
+
+    r = connect(fd, (struct sockaddr*)&dst, sizeof(dst));
+    if (r == 0 && getsockname(fd, (struct sockaddr*)&loc, &llen) == 0
+        && loc.sin_family == AF_INET && avudpsrc_ip_usable(ntohl(loc.sin_addr.s_addr))) {
+        snprintf(ip, (size_t)len, "%s", inet_ntoa(loc.sin_addr));
+    }
+#ifdef WIN32
+    closesocket(fd);
+#else
+    close(fd);
+#endif
+    return ip[0] ? 0 : -1;
+}
+
+/* 兜底：连选路都查不出来时，退化成"有默认网关的那块网卡" */
 static int avudpsrc_local_ip(char *ip, int len)
 {
     if (!ip || len < 8) return -1;
@@ -386,9 +424,12 @@ AVUDPSRC* avudpsrc_open(const char *url, void *buffer, int bufsize)
 
     // 组播：绑组地址，avudp 的 url_parse 会自动 join；单播：只听端口（绑 0.0.0.0）
     if (host[0] && is_mcast(host)) {
-        // join 网卡：URL 里没写 mcast_if 就自动挑一块（有默认网关的那块）
-        if (!s->mcast_if[0] && avudpsrc_local_ip(s->mcast_if, sizeof(s->mcast_if)) != 0) {
-            s->mcast_if[0] = '\0';
+        // join 网卡：URL 里没写 mcast_if 就按内核选路结果挑（和发端默认行为一致）；
+        // 选路查不出来才退化成"有默认网关的那块"。猜错网卡的表现是一帧都收不到。
+        if (!s->mcast_if[0] && avudpsrc_mcast_if(host, port, s->mcast_if, sizeof(s->mcast_if)) != 0) {
+            if (avudpsrc_local_ip(s->mcast_if, sizeof(s->mcast_if)) != 0) s->mcast_if[0] = '\0';
+            av_log(NULL, AV_LOG_WARNING, "avudp: no route to %s, multicast if fallback: %s\n",
+                   host, s->mcast_if[0] ? s->mcast_if : "(system default)");
         }
         off = snprintf(params, sizeof(params), "avudpc://%s:%d,stream0:aac,stream1:h264,stream2:meta", host, port);
         if (s->mcast_if[0] && off > 0 && off < (int)sizeof(params)) {
