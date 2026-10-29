@@ -363,6 +363,15 @@ static int is_p2p_url(const char *url)
     return strncmp(url, "avudpsonffp2p://", 16) == 0 || strncmp(url, "avudpconffp2p://", 16) == 0;
 }
 
+// 把 URL 里切出来的 token 拷进目标缓冲。token 最长 255 B，而目标有 32 / 64 字节的
+// （mcast_if / dec_key / host），snprintf("%s") 会被 -Wformat-truncation 判死 ——
+// 用 "%.*s" 显式给出上界，语义也正是"按目标长度截断"。
+static void copy_token(char *dst, int dlen, const char *src)
+{
+    if (!dst || dlen <= 0) return;
+    snprintf(dst, (size_t)dlen, "%.*s", dlen - 1, src ? src : "");
+}
+
 // URL 只给"怎么连"：host:port、timeout、mcast_if。
 // 编解码/帧率/采样率/声道全部来自 meta 流的 SDP；环形缓冲大小由 avudpsrc_open() 的参数给。
 static int parse_url(const char *url, char *host, int hlen, int *port,
@@ -386,16 +395,16 @@ static int parse_url(const char *url, char *host, int hlen, int *port,
         if (save) *save++ = '\0';
         // 先认关键字 token，再认 <host>:<port>，否则 "mcast_if:1.2.3.4" / "key:xxx" 会被当成 host
         if (strncmp(tok, "mcast_if:", 9) == 0) {
-            snprintf(mcast_if, (size_t)mlen, "%s", tok + 9);
+            copy_token(mcast_if, mlen, tok + 9);
             continue;
         }
         if (strncmp(tok, "key:", 4) == 0) {
-            snprintf(key, (size_t)klen, "%s", tok + 4);
+            copy_token(key, klen, tok + 4);
             continue;
         }
         if ((val = strchr(tok, ':')) != NULL && !host_set) {
             *val++ = '\0';
-            snprintf(host, (size_t)hlen, "%s", tok);
+            copy_token(host, hlen, tok);
             *port = atoi(val);
             host_set = 1;
             continue;
@@ -525,7 +534,8 @@ void avudpsrc_dump(AVUDPSRC *src, int page, char *str, int len)
 {
     if (!src || !str || len <= 0) return;
     snprintf(str, (size_t)len,
-             "avudp: a=%llu(%llu B) v=%llu(%llu B) drops=%llu io=%llu(%llu B)\n",
-             src->a_frames, src->a_bytes, src->v_frames, src->v_bytes,
-             src->drops, src->io_reads, src->io_bytes);
+             "avudp: a=%lld(%lld B) v=%lld(%lld B) drops=%lld io=%lld(%lld B)\n",
+             (long long)src->a_frames, (long long)src->a_bytes,
+             (long long)src->v_frames, (long long)src->v_bytes,
+             (long long)src->drops, (long long)src->io_reads, (long long)src->io_bytes);
 }

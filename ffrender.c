@@ -179,7 +179,9 @@ void render_video(void *ctx, AVFrame *video, int npkt)
     }
     render->callback(render->cbctx, PLAYER_VDEV_UNLOCK, NULL, 0);
 
-handle_avts_sync:
+// 标签后面必须跟一条语句，而这里紧跟的是声明（drop 分支跳过来时这些变量必须先初始化，
+// 所以只能写在这里、不能提到函数开头）⇒ 用一个空语句占位（C23 之前都这么写）
+handle_avts_sync: ;
     int64_t tick_cur   = av_gettime_relative() / 1000;
     int64_t tick_avdiff= (render->apts && render->vpts != video->pts) ? render->apts - video->pts : 0;
     render->tick_start =  render->tick_start ? render->tick_start : tick_cur;

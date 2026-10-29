@@ -1,6 +1,8 @@
 !.gitignore
 *.a
 *.exe
+# Linux 下编出来的可执行文件（Windows 那边是 *.exe，已被上面忽略）
+/fanplayer
 *.la
 *.lo
 *.log

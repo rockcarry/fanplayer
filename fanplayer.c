@@ -475,7 +475,9 @@ static void* video_decode_thread_proc(void *param)
         if (!(packet = pktqueue_video_dequeue(player->pktqueue, &npkt))) { check_play_completed(player, 1); render_video(player->ffrender, &frame[idx], npkt); continue; }
 
         // decode video packet
-decode: int ret = avcodec_send_packet(player->vcodec_context, packet);
+        // 注：标签后必须跟语句，而这里紧跟声明（硬件解码失败 goto 回来要重新初始化）⇒ 用空语句占位
+decode: ;
+        int ret = avcodec_send_packet(player->vcodec_context, packet);
         if (ret == -1 && player->vcodec_context->hw_device_ctx) { // if hardware decode failed fallback to software decode
             player->vcodec_context->get_format    = player->hwdec_get_format_sw;
             player->vcodec_context->hw_device_ctx = NULL;

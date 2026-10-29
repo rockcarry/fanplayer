@@ -24,12 +24,14 @@
 
 #ifdef WIN32
 #include <windows.h>
-static int open_file_dialog(HWND hwnd, char *name, int len)
+// hwnd 用 void* 而不是 HWND：非 Windows 平台上没有 HWND 这个类型（那是 windows.h 里的句柄），
+// 而调用点两边共用一段代码，签名必须平台中立 —— HWND 只在 Windows 实现里出现。
+static int open_file_dialog(void *hwnd, char *name, int len)
 {
     wchar_t file[256] = L"";
     OPENFILENAMEW ofn = {};
     ofn.lStructSize     = sizeof(ofn);
-    ofn.hwndOwner       = hwnd;
+    ofn.hwndOwner       = (HWND)hwnd;
     ofn.lpstrFilter     = L"AVI Files (*.avi)\0*.avi\0FLV Files (*.flv)\0*.flv\0MP3 Files (*.mp3)\0*.mp3\0MP4 Files (*.mp4)\0*.mp4\0All Files (*.*)\0*.*\0\0";
     ofn.nFilterIndex    = 4;
     ofn.lpstrFile       = file;
@@ -44,7 +46,12 @@ static int open_file_dialog(HWND hwnd, char *name, int len)
     return 0;
 }
 #else
-static int open_file_dialog(HWND hwnd, char *name, int len) { return -1; }
+// 非 Windows 没有系统文件对话框，'O' 键直接当作"取消"
+static int open_file_dialog(void *hwnd, char *name, int len)
+{
+    (void)hwnd; (void)name; (void)len;
+    return -1;
+}
 #endif
 
 typedef struct {
@@ -61,7 +68,11 @@ static char* gen_file_name(char *name, int len, char *ext)
 {
     time_t tt = time(NULL);
     struct tm tm;
-    localtime_s(&tm, &tt);
+#ifdef WIN32
+    localtime_s(&tm, &tt);  // MSVC/mingw：localtime_s(struct tm*, const time_t*)
+#else
+    localtime_r(&tt, &tm);  // POSIX：参数顺序相反，且没有 _s 版本
+#endif
     snprintf(name, len, "rec-%d-%02d-%02d-%02d%02d%02d.%s", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ext);
     return name;
 }
@@ -78,7 +89,8 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
             switch (len) {
             case ' ':
                 playing = (intptr_t)player_get(app->player, PLAYER_KEY_STATE, NULL) == 1;
-                player_set(app->player, PLAYER_KEY_STATE, (void*)(playing ? 2 : 1));
+                // PLAYER_KEY_* 的值一律按 intptr_t 传指针（32 位/64 位都对），不能直接 (void*)整数
+                player_set(app->player, PLAYER_KEY_STATE, (void*)(intptr_t)(playing ? 2 : 1));
                 break;
             case 'S': player_set(app->player, PLAYER_KEY_STRETCH, (void*)(intptr_t)(!player_get(app->player, PLAYER_KEY_STRETCH, NULL))); break;
             case 189: player_set(app->player, PLAYER_KEY_SPEED  , (void*)(intptr_t)( player_get(app->player, PLAYER_KEY_SPEED  , NULL) - 10)); break;
@@ -94,7 +106,8 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
                 player_set(app->player, PLAYER_KEY_SNAPSHOT, gen_file_name(file, sizeof(file), "png"));
                 break;
             case 'O':
-                if (0 == open_file_dialog((HWND)vdev_get(app->vdev, VDEV_KEY_HWND, NULL), file, sizeof(file))) {
+                // vdev_get 返回 long（句柄/整数一律 long 传），要经 intptr_t 才能转指针
+                if (0 == open_file_dialog((void*)(intptr_t)vdev_get(app->vdev, VDEV_KEY_HWND, NULL), file, sizeof(file))) {
                     player_set(app->player, PLAYER_KEY_URL, file);
                     player_set(app->player, PLAYER_KEY_STATE, (void*)4);
                 }
