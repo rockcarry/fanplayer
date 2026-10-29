@@ -289,8 +289,11 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
         av_dict_set(&opts, "framerate" , frate, 0);
     }
 
-    // avudp：先建收流源（内部已经在 mux FLV 了），再让 avformat 从它的 avio 里读
-    if (strncmp(player->url, "avudp://", 8) == 0) {
+    // avudp：先建收流源（内部已经在 mux FLV 了），再让 avformat 从它的 avio 里读。
+    // p2p 的两个 scheme 走同一条路径（avudpsrc 内部把整条 URL 交给 avudp）。
+    if (strncmp(player->url, "avudp://", 8) == 0
+        || strncmp(player->url, "avudpsonffp2p://", 16) == 0
+        || strncmp(player->url, "avudpconffp2p://", 16) == 0) {
         if (player->avio_buf ) player->avudpsrc = avudpsrc_open(player->url, player->avio_buf + AVUDP_DEF_AVIO_SIZE, player->use_avio - AVUDP_DEF_AVIO_SIZE);
         if (!player->avudpsrc) { av_log(NULL, AV_LOG_ERROR, "failed to open avudp url: %s !\n", player->url); goto done; }
     }

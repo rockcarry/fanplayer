@@ -355,6 +355,14 @@ static int avudpsrc_local_ip(char *ip, int len)
 #endif
 }
 
+// p2p（avudp on ffp2p）：URL 里没有 ip:port，整条交给 avudp（local/remote/server 由调用方给），
+// 本文件只补流参数。地址是 ffp2p 打洞成功后注入的，mcast_if / bind 都不适用。
+static int is_p2p_url(const char *url)
+{
+    if (!url) return 0;
+    return strncmp(url, "avudpsonffp2p://", 16) == 0 || strncmp(url, "avudpconffp2p://", 16) == 0;
+}
+
 // URL 只给"怎么连"：host:port、timeout、mcast_if。
 // 编解码/帧率/采样率/声道全部来自 meta 流的 SDP；环形缓冲大小由 avudpsrc_open() 的参数给。
 static int parse_url(const char *url, char *host, int hlen, int *port,
@@ -418,6 +426,16 @@ AVUDPSRC* avudpsrc_open(const char *url, void *buffer, int bufsize)
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init (&s->cond, NULL);
 
+    if (is_p2p_url(url)) {
+        // p2p：整条 URL 原样交给 avudp（它是 avudp 的参数串，不是 ip:port）
+        int n = snprintf(params, sizeof(params), "%s,stream0:aac,stream1:h264,stream2:meta", url);
+        if (n < 0 || n >= (int)sizeof(params)) {
+            av_log(NULL, AV_LOG_ERROR, "avudp: p2p url too long");
+            goto fail;
+        }
+        goto do_init;
+    }
+
     if (parse_url(url, host, sizeof(host), &port, s->mcast_if, sizeof(s->mcast_if), s->dec_key, sizeof(s->dec_key)) != 0) {
         av_log(NULL, AV_LOG_ERROR, "bad url: %s", url); goto fail;
     }
@@ -461,6 +479,7 @@ AVUDPSRC* avudpsrc_open(const char *url, void *buffer, int bufsize)
         }
     }
 
+do_init:
     av_log(NULL, AV_LOG_INFO, "avudp: open url: %s\n", url);
     av_log(NULL, AV_LOG_INFO, "avudp: params: %s, ring %d B\n", params, s->ring_size);
 
