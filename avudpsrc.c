@@ -401,7 +401,20 @@ AVUDPSRC* avudpsrc_open(const char *url, void *buffer, int bufsize)
             snprintf(params + off, (size_t)(sizeof(params) - (size_t)off), ",key:%s", s->dec_key);
         }
     } else {
-        int off = snprintf(params, sizeof(params), "avudpc://:%d,stream0:aac,stream1:h264,stream2:meta", port);
+        // 单播 = client：连到摄像机（server）的 ip:port，自己不绑固定端口。
+        // 只给端口（":9510"）会被 avudp 当成"只监听"的收端 —— 它不发 KEEP，server 就
+        // 永远不知道往哪送，表现就是"连上了但一帧都没有"。
+        int off = (host[0] && strcmp(host, "0.0.0.0") != 0)
+                ? snprintf(params, sizeof(params), "avudpc://%s:%d,stream0:aac,stream1:h264,stream2:meta", host, port)
+                : snprintf(params, sizeof(params), "avudpc://:%d,stream0:aac,stream1:h264,stream2:meta", port);
+        if (!host[0] || strcmp(host, "0.0.0.0") == 0) {
+            // avudp 把 "avudpc://:port" 解释成 GROUP_RX（只监听、不发 KEEP），
+            // 服务端单播要等客户端首包/KEEP 才建会话，所以这种写法收不到单播推流。
+            // 注意：日志必须纯 ASCII —— Windows 控制台是 GBK 代码页，源码是 UTF-8，
+            // 直接打中文会变乱码（没有做 UTF-8 -> ACP 转换）。
+            av_log(NULL, AV_LOG_WARNING, "avudp: port only (%d), treated as group-rx (no KEEP), "
+                   "use <server-ip>:%d to receive unicast\n", port, port);
+        }
         if (s->dec_key[0] && off > 0 && off < (int)sizeof(params)) {
             snprintf(params + off, (size_t)(sizeof(params) - (size_t)off), ",key:%s", s->dec_key);
         }

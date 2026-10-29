@@ -23,7 +23,7 @@ LDFLAGS += -no-undefined
 if WIN32
 CFLAGS  += -DWIN32 -mwindows
 # iphlpapi：avudpsrc.c 用 GetAdaptersAddresses 自动挑组播网卡；ws2_32：socket 那套
-LDFLAGS += -lcomdlg32 -liphlpapi -lws2_32
+LDFLAGS += -lcomdlg32 -liphlpapi -lws2_32 -lgdi32
 endif
 
 if LINUX
