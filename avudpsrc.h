@@ -8,9 +8,8 @@
 extern "C" {
 #endif
 
-#define AVUDP_DEF_BUFF_SIZE (256 * 1024)
-#define AVUDP_MIN_BUFF_SIZE (128 * 1024)
-#define AVUDP_DEF_AVIO_SIZE (64  * 1024)
+#define AVUDP_MIN_BUFF_SIZE (256 * 1024)
+#define AVUDP_MIN_AVIO_SIZE (4   * 1024)
 
 // avudp 拉流源：avudp 收帧 → flv muxer → 字节环形缓冲 → AVIOContext(read_packet) → avformat
 // URL 形式（只描述"怎么连"，编解码信息不从这里来）：
@@ -26,9 +25,11 @@ extern "C" {
 // 重发的 SDP：收到后按里面的信息初始化 flv muxer，并按"帧率/采样率"推算音视频 pts。
 typedef struct AVUDPSRC AVUDPSRC;
 
-// bufsize：FLV 环形缓冲字节数，必须 >= AVUDP_MIN_BUFF_SIZE - AVUDP_DEF_AVIO_SIZE（64KB），
-// 否则直接返回 NULL；不做默认值、不做对齐，由调用方保证。
-AVUDPSRC* avudpsrc_open (const char *url, void *buffer, int bufsize);
+// bufsize：FLV 环形缓冲的字节数（不含 AVUDPSRC 结构体本身），必须 >= AVUDP_MIN_BUFF_SIZE，
+// 否则直接返回 NULL；缓冲随句柄一起 malloc（在结构体尾部），avudpsrc_close() 一并释放，
+// 调用方不需要、也不应该自己准备 buffer。不做默认值、不做对齐。
+// AVUDP_MIN_AVIO_SIZE 是给 avio_alloc_context() 的读缓冲下限，与上面的环形缓冲互不占用。
+AVUDPSRC* avudpsrc_open (const char *url, int bufsize);
 void      avudpsrc_close(AVUDPSRC **psrc);
 
 // 打断：置 closed 并唤醒环形缓冲的等待者，让阻塞中的 io_read 立刻返回 EOF。

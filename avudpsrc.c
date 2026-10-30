@@ -415,22 +415,23 @@ static int parse_url(const char *url, char *host, int hlen, int *port,
 }
 
 /* ---------------- open / close ---------------- */
-AVUDPSRC* avudpsrc_open(const char *url, void *buffer, int bufsize)
+AVUDPSRC* avudpsrc_open(const char *url, int bufsize)
 {
     AVUDPSRC *s;
     char      host[64], params[256];
     int       port = 0, off;
-    if (!url || !buffer || bufsize < AVUDP_MIN_BUFF_SIZE - AVUDP_DEF_AVIO_SIZE) return NULL;
-    s = (AVUDPSRC*)calloc(1, sizeof(AVUDPSRC));
+    if (!url || bufsize < AVUDP_MIN_BUFF_SIZE) return NULL;
+    s = (AVUDPSRC*)malloc(sizeof(AVUDPSRC) + bufsize);
     if (!s) return NULL;
 
     // 编解码/帧率/采样率/声道等 SDP 到了才有真实值，这里只是让字段有初值
+    memset(s, 0, sizeof(*s));
     s->aenc      = 1;
     s->venc      = 0;
     s->frate     = 25;
     s->arate     = 16000;
     s->chnum     = 1;
-    s->ring_buff = buffer;
+    s->ring_buff = (uint8_t*)(s + 1);
     s->ring_size = bufsize;
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init (&s->cond, NULL);

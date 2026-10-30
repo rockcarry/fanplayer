@@ -51,12 +51,13 @@ typedef struct {
     #define PS_CLOSE      (1 << 7)  // close flag
     #define PS_COMPLETED  (1 << 8)  // play completed
     #define PS_RECORD     (1 << 9)  // enable recorder
-    int              status;
+    uint32_t         status;
     int64_t          seek_pos ;
     int64_t          seek_dest;
     int              seek_diff;
 
-    pthread_mutex_t  lock;
+    pthread_mutex_t  status_lock;
+    pthread_mutex_t  player_lock;
     pthread_t        avdemux_thread;
     pthread_t        adecode_thread;
     pthread_t        vdecode_thread;
@@ -89,7 +90,6 @@ typedef struct {
     int  rtsp_transport;           // w  rtsp 传输模式，0 - 自动，1 - udp，2 - tcp
 
     int      use_avio;             // w  use avio
-    uint8_t *avio_buf;             // avio buffer
     void    *avudpsrc;             // avudp 拉流源（avudp:// 时非 NULL）
 
     char         hwdec_str[32];
@@ -171,9 +171,9 @@ static long player_callback(void *cbctx, int msg, void *buf, int len)
 
 static void player_update_status(PLAYER *player, int clear, int set)
 {
-    pthread_mutex_lock(&player->lock);
+    pthread_mutex_lock(&player->status_lock);
     player->status = (player->status & ~clear) | set;
-    pthread_mutex_unlock(&player->lock);
+    pthread_mutex_unlock(&player->status_lock);
 }
 
 static enum AVPixelFormat find_fmt_by_hw_type(const enum AVHWDeviceType type)
@@ -253,18 +253,27 @@ static int get_stream_total(PLAYER *player, enum AVMediaType type) {
 }
 
 static void player_send_message(PLAYER *player, int msg, void *buf, int len) {
-    player->callback(player->cbctx, msg, buf, len);
+    uint32_t status;
+    pthread_mutex_lock(&player->status_lock);
+    status = player->status;
+    pthread_mutex_unlock(&player->status_lock);
+    if (!(status & PS_CLOSE)) player->callback(player->cbctx, msg, buf, len);
 }
 
 static int player_prepare_or_free(PLAYER *player, int prepare)
 {
-    AVDictionary *opts = NULL;
-    int           ret  = -1;
+    AVIOContext  *avioctx   = player->avformat_context ? player->avformat_context->pb : NULL;
+    AVDictionary *opts      = NULL;
+    int           use_avio  = player->use_avio;
+    int           use_avudp = 0;
+    int           ret       = -1;
     char vsize[64], frate[64];
 
     if (player->acodec_context  ) avcodec_free_context(&player->acodec_context  );
     if (player->vcodec_context  ) avcodec_free_context(&player->vcodec_context  );
     if (player->avformat_context) avformat_close_input(&player->avformat_context);
+    if (avioctx                 ) av_freep            (&avioctx->buffer         );
+    if (avioctx                 ) avio_context_free   (&avioctx                 );
     if (player->hwdec_devctx    ) av_buffer_unref     (&player->hwdec_devctx    );
     if (player->avudpsrc        ) avudpsrc_close  ((AVUDPSRC**)&player->avudpsrc);
     if (!prepare) return 0;
@@ -294,7 +303,9 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     if (strncmp(player->url, "avudp://", 8) == 0
         || strncmp(player->url, "avudpsonffp2p://", 16) == 0
         || strncmp(player->url, "avudpconffp2p://", 16) == 0) {
-        if (player->avio_buf ) player->avudpsrc = avudpsrc_open(player->url, player->avio_buf + AVUDP_DEF_AVIO_SIZE, player->use_avio - AVUDP_DEF_AVIO_SIZE);
+        use_avudp = use_avio > AVUDP_MIN_BUFF_SIZE ? use_avio : AVUDP_MIN_BUFF_SIZE;
+        use_avio  = AVUDP_MIN_AVIO_SIZE;
+        player->avudpsrc = avudpsrc_open(player->url, use_avudp);
         if (!player->avudpsrc) { av_log(NULL, AV_LOG_ERROR, "failed to open avudp url: %s !\n", player->url); goto done; }
     }
 
@@ -304,18 +315,20 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
 
         // setup interrupt_callback
         player->avformat_context->interrupt_callback.callback = interrupt_callback;
-        player->avformat_context->interrupt_callback.opaque = player;
+        player->avformat_context->interrupt_callback.opaque   = player;
         player->avformat_context->video_codec_id = player->video_codecid;
 
         // set init_timetick & init_timeout
         player->read_timelast = av_gettime_relative();
         player->read_timeout  = player->init_timeout ? player->init_timeout * 1000 : -1;
 
-        if (player->use_avio) {
-            int   avio_len = player->avudpsrc ? AVUDP_DEF_AVIO_SIZE   : player->use_avio;
-            void *read_cb  = player->avudpsrc ? avudpsrc_avio_read_cb : avio_read_callback;
-            void *seek_cb  = player->avudpsrc ? NULL                  : avio_seek_callback;
-            player->avformat_context->pb = avio_alloc_context(player->avio_buf, avio_len, 0, NULL, read_cb, NULL, seek_cb);
+        if (use_avio) {
+            void *read_cb = use_avudp ? avudpsrc_avio_read_cb : avio_read_callback;
+            void *seek_cb = use_avudp ? NULL                  : avio_seek_callback;
+            uint8_t *buf = av_malloc(use_avio);
+            if (!buf) { av_log(NULL, AV_LOG_ERROR, "failed to alloc avio buffer !\n"); goto done; }
+            player->avformat_context->pb = avio_alloc_context(buf, use_avio, 0, NULL, read_cb, NULL, seek_cb);
+            if (!player->avformat_context->pb) { av_free(buf); av_log(NULL, AV_LOG_ERROR, "failed to alloc avio context !\n"); goto done; }
             player->avformat_context->pb->opaque = player->avudpsrc ? player->avudpsrc : player;
         }
         if (avformat_open_input(&player->avformat_context, player->url, NULL, &opts) != 0) { // if failed, no need call avformat_free_context
@@ -358,17 +371,11 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     player->video_codecid      = player->avformat_context->video_codec_id;
     ret = 0; // prepare ok
 
-done:
+done:;
+    // if player prepare failed
+    if (ret != 0) player_prepare_or_free(player, 0);
     // send player init message
     player_send_message(player, ret == 0 ? PLAYER_OPEN_SUCCESS : PLAYER_OPEN_FAILED, NULL, 0);
-    if (ret == 0 && player->open_autoplay) {
-        if (pthread_equal(pthread_self(), player->avdemux_thread)) {
-            player_update_status(player, -1, 0);
-            render_set(player->ffrender, "i_reset", (void*)-1);
-        } else {
-            player_set(player, PLAYER_KEY_STATE, (void*)1);
-        }
-    }
     return ret;
 }
 
@@ -558,52 +565,48 @@ static void player_state(void *ctx, int state)
 {
     if (!ctx) return;
     PLAYER *player = ctx;
-    pthread_mutex_lock(&player->lock);
+    pthread_mutex_lock(&player->player_lock);
     switch (state) {
     case 0: case 4:
         avudpsrc_abort(player->avudpsrc);
-        player->status = PS_CLOSE;
+        player_update_status(player, 0xFFFFFFFF, PS_CLOSE);
         if (player->avdemux_thread) { pthread_join(player->avdemux_thread, NULL); player->avdemux_thread = (pthread_t)NULL; } // wait avdemux thread exit
-        player->status = 0;
+        player_update_status(player, 0xFFFFFFFF, 0);
         if (state == 0) break;
     case 1:
-        if (!player->avdemux_thread) pthread_create(&player->avdemux_thread, NULL, av_demux_thread_proc    , player);
+        if (!player->avdemux_thread) pthread_create(&player->avdemux_thread, NULL, av_demux_thread_proc, player);
         render_set(player->ffrender, "i_reset", (void*)-1);
-        player->status &= PS_CLOSE;
+        player_update_status(player, ~PS_CLOSE, 0);
         break;
     case 2:
-        player->status |= PS_R_PAUSE;
+        player_update_status(player, 0, PS_R_PAUSE);
         break;
     }
-    pthread_mutex_unlock(&player->lock);
+    pthread_mutex_unlock(&player->player_lock);
 }
 
 void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
 {
     if (!params) return NULL;
     char strval[256] = "";
-    int use_avio = atoi(parse_params(params, "i_use_avio", strval, sizeof(strval)) ? strval : "0");
-    use_avio = ALIGN(use_avio, 256);
-
-    PLAYER *player = (PLAYER*)calloc(1, sizeof(PLAYER) + use_avio);
+    PLAYER *player   = (PLAYER*)calloc(1, sizeof(PLAYER));
     if (!player) return NULL;
 
     player->callback = callback ? callback : player_callback;
     player->cbctx    = cbctx;
     player->hwdec_fmt= AV_PIX_FMT_NONE;
 
-    player->video_vwidth     = atoi(parse_params(params, "i_video_vwidth"      , strval, sizeof(strval)) ? strval : "0");
-    player->video_vheight    = atoi(parse_params(params, "i_video_vheight"     , strval, sizeof(strval)) ? strval : "0");
-    player->video_frame_rate = atoi(parse_params(params, "i_video_frame_rate"  , strval, sizeof(strval)) ? strval : "0");
-    player->video_stream_cur = atoi(parse_params(params, "i_video_stream_cur"  , strval, sizeof(strval)) ? strval : "0");
-    player->video_codecid    = atoi(parse_params(params, "i_video_codecid"     , strval, sizeof(strval)) ? strval : "0");
-    player->audio_stream_cur = atoi(parse_params(params, "i_audio_stream_cur"  , strval, sizeof(strval)) ? strval : "0");
-    player->init_timeout     = atoi(parse_params(params, "i_init_timeout"      , strval, sizeof(strval)) ? strval : "0");
-    player->open_autoplay    = atoi(parse_params(params, "i_open_autoplay"     , strval, sizeof(strval)) ? strval : "0");
-    player->auto_reconnect   = atoi(parse_params(params, "i_auto_reconnect"    , strval, sizeof(strval)) ? strval : "0");
-    player->rtsp_transport   = atoi(parse_params(params, "i_rtsp_transport"    , strval, sizeof(strval)) ? strval : "0");
-    player->use_avio         = use_avio;
-    player->avio_buf         = (uint8_t*)(player + 1);
+    player->video_vwidth     = atoi(parse_params(params, "i_video_vwidth"    , strval, sizeof(strval)) ? strval : "0");
+    player->video_vheight    = atoi(parse_params(params, "i_video_vheight"   , strval, sizeof(strval)) ? strval : "0");
+    player->video_frame_rate = atoi(parse_params(params, "i_video_frame_rate", strval, sizeof(strval)) ? strval : "0");
+    player->video_stream_cur = atoi(parse_params(params, "i_video_stream_cur", strval, sizeof(strval)) ? strval : "0");
+    player->video_codecid    = atoi(parse_params(params, "i_video_codecid"   , strval, sizeof(strval)) ? strval : "0");
+    player->audio_stream_cur = atoi(parse_params(params, "i_audio_stream_cur", strval, sizeof(strval)) ? strval : "0");
+    player->init_timeout     = atoi(parse_params(params, "i_init_timeout"    , strval, sizeof(strval)) ? strval : "0");
+    player->open_autoplay    = atoi(parse_params(params, "i_open_autoplay"   , strval, sizeof(strval)) ? strval : "0");
+    player->auto_reconnect   = atoi(parse_params(params, "i_auto_reconnect"  , strval, sizeof(strval)) ? strval : "0");
+    player->rtsp_transport   = atoi(parse_params(params, "i_rtsp_transport"  , strval, sizeof(strval)) ? strval : "0");
+    player->use_avio         = atoi(parse_params(params, "i_use_avio"        , strval, sizeof(strval)) ? strval : "0");
     parse_params(params, "s_hwdec_name", player->hwdec_str, sizeof(player->hwdec_str));
     parse_params(params, "s_url"       , player->url      , sizeof(player->url      ));
 
@@ -626,7 +629,8 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     render_set(player->ffrender, PLAYER_KEY_AUDIO_NPKT , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_AUDIO_NPKT , strval, sizeof(strval)) ? strval : "0"));
     render_set(player->ffrender, PLAYER_KEY_VIDEO_NPKT , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_VIDEO_NPKT , strval, sizeof(strval)) ? strval : "0"));
 
-    pthread_mutex_init(&player->lock, NULL); // init lock
+    pthread_mutex_init(&player->player_lock, NULL); // init player lock
+    pthread_mutex_init(&player->status_lock, NULL); // init status lock
     if (player->url[0] && player->open_autoplay) player_set(player, PLAYER_KEY_STATE, (void*)1);
     return player;
 }
@@ -636,7 +640,8 @@ void player_exit(void *ctx)
     if (!ctx) return;
     PLAYER *player = ctx;
     player_state(player, 0);
-    pthread_mutex_destroy(&player->lock);
+    pthread_mutex_destroy(&player->player_lock);
+    pthread_mutex_destroy(&player->status_lock);
     render_exit(player->ffrender);
     avformat_network_deinit(); // deinit network
     free(player);
@@ -786,7 +791,6 @@ void player_dump(void *ctx, char *str, int len, int page)
 
     // avio
     DUMP("use_avio: %d", player->use_avio);
-    DUMP("avio_buf: %p", player->avio_buf);
 
     // hwdec
     DUMP("hwdec_str          : %s", player->hwdec_str);
