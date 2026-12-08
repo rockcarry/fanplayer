@@ -17,9 +17,12 @@ extern "C" {
 //     不给 ip 只听该端口（收广播）；ip 是 224~239 按组播 join，否则绑 0.0.0.0。
 //     mcast_if 不写 = 自动探测（多网卡机器探测错了再显式指定）。
 //     key 是载荷加密的预共享密钥，必须和推送端一致（收加密流不给 key ⇒ 一帧都收不到）。
-//   avudpsonffp2p://local:<uuid>,server:<url>,...            avudp on ffp2p，无 ip:port
-//   avudpconffp2p://local:<uuid>,remote:<uuid>,server:<url>,...
+//   avudponffp2p://[<对端 uuid>@]<信令主机>[:端口][,...]     avudp on ffp2p，无 ip:port
+//     没有 @ = 本端是发端（server），有 @ = 本端是收端（client，@ 前是要连的摄像机 uuid）。
 //     p2p 下整条 URL 原样交给 avudp，本文件只追加 stream0/1/2；其余键透传给 ffp2p。
+//     dtoken（设备凭证）不写进 URL：用 avudpsrc_open() 的第 3 个参数给，
+//     文件里在 avudp_init 之后 avudp_set("dtoken") + avudp_set("i_state","1") 起链
+//     （init 只创建、不建链，这样凭证可以先到）。
 //
 // 编解码/帧率/采样率/声道全部来自发送端在 stream2（meta，AVUDP_TYPE_META）里随 I 帧
 // 重发的 SDP：收到后按里面的信息初始化 flv muxer，并按"帧率/采样率"推算音视频 pts。
@@ -29,7 +32,9 @@ typedef struct AVUDPSRC AVUDPSRC;
 // 否则直接返回 NULL；缓冲随句柄一起 malloc（在结构体尾部），avudpsrc_close() 一并释放，
 // 调用方不需要、也不应该自己准备 buffer。不做默认值、不做对齐。
 // AVUDP_MIN_AVIO_SIZE 是给 avio_alloc_context() 的读缓冲下限，与上面的环形缓冲互不占用。
-AVUDPSRC* avudpsrc_open (const char *url, int bufsize);
+// dtoken：p2p 设备凭证（NULL / 空串 = 没有）。只对 avudponffp2p:// 有意义：
+//   内部在 avudp_init 之后 set("dtoken") + set("i_state","1")；非 p2p 的 URL 忽略它。
+AVUDPSRC* avudpsrc_open (const char *url, int bufsize, const char *dtoken);
 void      avudpsrc_close(AVUDPSRC **psrc);
 
 // 打断：置 closed 并唤醒环形缓冲的等待者，让阻塞中的 io_read 立刻返回 EOF。

@@ -58,7 +58,17 @@ struct AVUDPSRC {
 
     uint32_t a_pts, v_pts;
     int64_t  a_frames, a_bytes, v_frames, v_bytes, drops, io_reads, io_bytes;
+
+    // 首帧各段的到达时刻（ms，0 = 还没到）：open → sdp(meta) → 第一个关键帧进 muxer → avformat 读到首字节。
+    // 出图慢的时候先看这三段，别在解码/渲染上瞎猜（dump 里打出来）。
+    uint32_t open_ms, sdp_ms, key_ms, io_ms;
+    uint32_t key_drop_no_sdp;  // 关键帧比 SDP 先到 ⇒ 没有 muxer，只能丢（每丢一个就要等下一个 I 帧）
 };
+
+static uint32_t avudpsrc_now_ms(void)
+{
+    return (uint32_t)(av_gettime_relative() / 1000);
+}
 
 static int ringbuf_write(char *rbuf, int maxsize, int tail, char *src, int len)
 {
@@ -154,6 +164,7 @@ static long avudp_frame(void *cbctx, int type, const void *evp)
     if (ev->stream == STREAM_META) {
         if (!(s->flags & FLAG_SDPRDY)) {
             s->flags |= FLAG_SDPRDY;
+            s->sdp_ms = avudpsrc_now_ms();
             sdp_parse(s, (const char*)buf, len);
             if (!s->muxer) s->muxer = flvmuxer_init(s->aenc, s->aac_info, s->venc, s->frate, muxer_callback, s);
         }
@@ -172,7 +183,17 @@ static long avudp_frame(void *cbctx, int type, const void *evp)
             s->muxer->header(s->muxer, "all");
             s->flags |= FLAG_HDRRDY;
         }
+        if (key && !s->key_ms) s->key_ms = avudpsrc_now_ms();
         s->muxer->video(s->muxer, buf, len, key, s->v_pts);
+    } else if (ev->stream == STREAM_VIDEO) {
+        // 关键帧比 meta(SDP) 先到 ⇒ 没有 muxer，这一帧只能丢。发端是"先 SDP 再 I 帧"，
+        // 所以只有 SDP 丢包/乱序时才会走到这里；丢一个 I 帧就得等下一个（GOP 多长等多久）。
+        // 计个数，dump 里能看出来（这是"打开慢"最典型的来源）。
+        if (ev->packet_type == AVUDP_PKT_KEY) {
+            s->key_drop_no_sdp++;
+            if (s->key_drop_no_sdp == 1)
+                av_log(NULL, AV_LOG_WARNING, "avudp: key frame before SDP, dropped (wait next I frame)\n");
+        }
     }
 
     // resync apts & vpts
@@ -197,6 +218,7 @@ int avudpsrc_avio_read_cb(void *opaque, uint8_t *buf, int size)
     s->ring_curr -= n;
     pthread_mutex_unlock(&s->lock);
     if (n <= 0) return AVERROR_EOF;
+    if (!s->io_ms) s->io_ms = avudpsrc_now_ms();  // avformat 第一次读到字节（muxer 已写头）
     s->io_reads++;
     s->io_bytes += n;
     return n;
@@ -355,12 +377,17 @@ static int avudpsrc_local_ip(char *ip, int len)
 #endif
 }
 
-// p2p（avudp on ffp2p）：URL 里没有 ip:port，整条交给 avudp（local/remote/server 由调用方给），
+// p2p（avudp on ffp2p）：URL 里没有 ip:port，整条交给 avudp（local/remote/server 由 URL 给），
 // 本文件只补流参数。地址是 ffp2p 打洞成功后注入的，mcast_if / bind 都不适用。
+//   avudponffp2p://<信令主机>              本端是发端（server）
+//   avudponffp2p://<对端 uuid>@<信令主机>  本端是收端（client），@ 前是要连的摄像机
+#define P2P_SCHEME     "avudponffp2p://"
+#define P2P_SCHEME_LEN 15
+
 static int is_p2p_url(const char *url)
 {
     if (!url) return 0;
-    return strncmp(url, "avudpsonffp2p://", 16) == 0 || strncmp(url, "avudpconffp2p://", 16) == 0;
+    return strncmp(url, P2P_SCHEME, P2P_SCHEME_LEN) == 0;
 }
 
 // 把 URL 里切出来的 token 拷进目标缓冲。token 最长 255 B，而目标有 32 / 64 字节的
@@ -415,12 +442,13 @@ static int parse_url(const char *url, char *host, int hlen, int *port,
 }
 
 /* ---------------- open / close ---------------- */
-AVUDPSRC* avudpsrc_open(const char *url, int bufsize)
+AVUDPSRC* avudpsrc_open(const char *url, int bufsize, const char *dtoken)
 {
     AVUDPSRC *s;
     char      host[64], params[256];
-    int       port = 0, off;
+    int       port = 0, off, p2p;
     if (!url || bufsize < AVUDP_MIN_BUFF_SIZE) return NULL;
+    p2p = is_p2p_url(url);
     s = (AVUDPSRC*)malloc(sizeof(AVUDPSRC) + bufsize);
     if (!s) return NULL;
 
@@ -433,10 +461,11 @@ AVUDPSRC* avudpsrc_open(const char *url, int bufsize)
     s->chnum     = 1;
     s->ring_buff = (uint8_t*)(s + 1);
     s->ring_size = bufsize;
+    s->open_ms   = avudpsrc_now_ms();  // 首帧计时的起点
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init (&s->cond, NULL);
 
-    if (is_p2p_url(url)) {
+    if (p2p) {
         // p2p：整条 URL 原样交给 avudp（它是 avudp 的参数串，不是 ip:port）
         int n = snprintf(params, sizeof(params), "%s,stream0:aac,stream1:h264,stream2:meta", url);
         if (n < 0 || n >= (int)sizeof(params)) {
@@ -498,6 +527,23 @@ do_init:
         av_log(NULL, AV_LOG_ERROR, "avudp_init failed: %s", params);
         goto fail;
     }
+    // p2p 两段式：init 只创建、不建链 ⇒ 凭证先 set，再用 i_state 1 起链（否则无凭证连一次 → 1002）。
+    if (p2p) {
+        if (dtoken && dtoken[0]) {
+            if (avudp_set(s->avudp, "dtoken", (char*)dtoken) != 0) {
+                av_log(NULL, AV_LOG_ERROR, "avudp: p2p set dtoken failed\n");
+                goto fail;
+            }
+            av_log(NULL, AV_LOG_INFO, "avudp: p2p dtoken set\n");
+        } else {
+            av_log(NULL, AV_LOG_WARNING, "avudp: p2p 没有 dtoken（靠 URL 里的 local:<uuid> 建链）\n");
+        }
+        if (avudp_set(s->avudp, "i_state", "1") != 0) {
+            av_log(NULL, AV_LOG_ERROR, "avudp: p2p start (i_state=1) failed\n");
+            goto fail;
+        }
+        av_log(NULL, AV_LOG_INFO, "avudp: p2p start, waiting for peer\n");
+    }
     // 注意：mux 不在这里开。要等 meta 流的 SDP + 第一个关键帧（见 mux_maybe_open），
     // 否则 flvmuxer 第一次 video() 收到的是 P 帧，写不出 avcC 序列头。
     return s;
@@ -531,12 +577,26 @@ void avudpsrc_close(AVUDPSRC **psrc)
     free(s); *psrc = NULL;
 }
 
+// 首帧各段相对 open 的毫秒数；还没到就写 "-"（value 是绝对时刻，0 = 没有）
+static const char* avudpsrc_lat_str(char *buf, int len, uint32_t t, uint32_t base)
+{
+    if (!t) snprintf(buf, (size_t)len, "-");
+    else    snprintf(buf, (size_t)len, "+%ums", (unsigned)(t - base));
+    return buf;
+}
+
 void avudpsrc_dump(AVUDPSRC *src, int page, char *str, int len)
 {
+    char s1[24], s2[24], s3[24];
     if (!src || !str || len <= 0) return;
     snprintf(str, (size_t)len,
-             "avudp: a=%lld(%lld B) v=%lld(%lld B) drops=%lld io=%lld(%lld B)\n",
+             "avudp: a=%lld(%lld B) v=%lld(%lld B) drops=%lld io=%lld(%lld B)\n"
+             "avudp lat: sdp %s, key %s, io %s, key drop(no sdp) %u\n",
              (long long)src->a_frames, (long long)src->a_bytes,
              (long long)src->v_frames, (long long)src->v_bytes,
-             (long long)src->drops, (long long)src->io_reads, (long long)src->io_bytes);
+             (long long)src->drops, (long long)src->io_reads, (long long)src->io_bytes,
+             avudpsrc_lat_str(s1, sizeof(s1), src->sdp_ms, src->open_ms),
+             avudpsrc_lat_str(s2, sizeof(s2), src->key_ms, src->open_ms),
+             avudpsrc_lat_str(s3, sizeof(s3), src->io_ms , src->open_ms),
+             src->key_drop_no_sdp);
 }

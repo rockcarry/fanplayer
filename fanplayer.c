@@ -91,6 +91,7 @@ typedef struct {
 
     int      use_avio;             // w  use avio
     void    *avudpsrc;             // avudp 拉流源（avudp:// 时非 NULL）
+    char     p2p_dtoken[128];      // w  p2p 设备凭证（init_params 的 ffp2p_dtoken:，空 = 没有）
 
     char         hwdec_str[32];
     int          hwdec_type;
@@ -299,13 +300,12 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     }
 
     // avudp：先建收流源（内部已经在 mux FLV 了），再让 avformat 从它的 avio 里读。
-    // p2p 的两个 scheme 走同一条路径（avudpsrc 内部把整条 URL 交给 avudp）。
+    // p2p 走同一条路径（avudpsrc 内部把整条 URL 交给 avudp，并负责 set dtoken + i_state 1 起链）。
     if (strncmp(player->url, "avudp://", 8) == 0
-        || strncmp(player->url, "avudpsonffp2p://", 16) == 0
-        || strncmp(player->url, "avudpconffp2p://", 16) == 0) {
+        || strncmp(player->url, "avudponffp2p://", 15) == 0) {
         use_avudp = use_avio > AVUDP_MIN_BUFF_SIZE ? use_avio : AVUDP_MIN_BUFF_SIZE;
         use_avio  = AVUDP_MIN_AVIO_SIZE;
-        player->avudpsrc = avudpsrc_open(player->url, use_avudp);
+        player->avudpsrc = avudpsrc_open(player->url, use_avudp, player->p2p_dtoken);
         if (!player->avudpsrc) { av_log(NULL, AV_LOG_ERROR, "failed to open avudp url: %s !\n", player->url); goto done; }
     }
 
@@ -609,6 +609,10 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     player->use_avio         = atoi(parse_params(params, "i_use_avio"        , strval, sizeof(strval)) ? strval : "0");
     parse_params(params, "s_hwdec_name", player->hwdec_str, sizeof(player->hwdec_str));
     parse_params(params, "s_url"       , player->url      , sizeof(player->url      ));
+    // p2p 设备凭证：--init_params=ffp2p_dtoken:xxx（也接受 avudp 那边的 s_dtoken:）
+    if (!parse_params(params, "ffp2p_dtoken", player->p2p_dtoken, sizeof(player->p2p_dtoken))) {
+        parse_params(params, "s_dtoken", player->p2p_dtoken, sizeof(player->p2p_dtoken));
+    }
 
     // init network
     avformat_network_init();
@@ -791,6 +795,16 @@ void player_dump(void *ctx, char *str, int len, int page)
 
     // avio
     DUMP("use_avio: %d", player->use_avio);
+
+    // avudp 收流源：帧数 + 首帧各段耗时（sdp/key/io 相对 open）
+    if (player->avudpsrc) {
+        char sbuf[256];
+        size_t l;
+        avudpsrc_dump((AVUDPSRC*)player->avudpsrc, 0, sbuf, sizeof(sbuf));
+        l = strlen(sbuf);
+        if (l) sbuf[l - 1] = '\0'; // dump 自带换行，去掉；DUMP 会补
+        DUMP("%s", sbuf);
+    }
 
     // hwdec
     DUMP("hwdec_str          : %s", player->hwdec_str);

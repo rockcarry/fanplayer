@@ -61,18 +61,17 @@ enum {
 // "i_rtsp_transport  : ?\n"   0 - auto, 1 - udp, 2 - tcp
 // "s_hwdec_name      : ???\n" if you want to use hw decoding, please set this hwdec name, example: dxva2
 // "s_url             : ???\n" the url to play, note: url should be using utf-8 encoding
+// "ffp2p_dtoken      : ???\n" p2p 设备凭证（只对 avudponffp2p:// 有意义；也接受 s_dtoken:）
 //
 // s_url 支持的形式：
 //   rtsp://、rtmp://、dshow://、http(s)://、本地文件
 //   avudp://<ip>:<port>[,mcast_if:<IP>][,key:<s>] avudp 收流，只认 mcast_if: 和 key:
 //       端口前不给 ip = 只听该端口（收广播）；224~239 按组播 join。
 //       编解码/帧率/声道来自发端 meta 流的 SDP，不用在这里配；key 必须与发端一致。
-//   avudpsonffp2p://local:<uuid>,remote:<uuid>,server:<url>,...   avudp on ffp2p（无 ip:port）
-//   avudpconffp2p://local:<uuid>,remote:<uuid>,server:<url>,...   同上，client 角色主动入会
-//       两者 local:/server: 必填，conffp2p 还要 remote:；p2p 是 1:1，不支持组播。
-// 注意：走 avudp / p2p 时 i_use_avio 必须 >= 131072（128KB）——前 64KB 给 avformat，
-//   剩下的当 FLV 环缓冲，环缓冲 < 64KB 时 avudpsrc_open 返回 NULL（日志 failed to open
-//   avudp url）。默认 i_use_avio = 0，播 avudp/p2p 一定失败。
+//   avudponffp2p://[<对端 uuid>@]<信令主机>[:端口][,...]   avudp on ffp2p（无 ip:port）
+//       没有 @ = 发端（server），有 @ = 收端（client，@ 前是要连的摄像机 uuid）；
+//       凭证用 init_params 的 ffp2p_dtoken: 给（不进 URL）；p2p 是 1:1，不支持组播。
+// 注意：走 avudp / p2p 时环形缓冲固定为 256KB（i_use_avio 只用来调大它，不用设也照样能播）。
 void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx);
 void  player_exit(void *ctx);
 
