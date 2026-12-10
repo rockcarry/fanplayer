@@ -342,9 +342,22 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     }
 
     // find stream info
+    // 这一步会卡死的情况：发端 SDP 声明了音频、却一包音频都不发（例如摄像机没接 mic），
+    // 收端的 FLV 里就只有一条 AAC 序列头、没有任何音频包，而活流永远不会 EOF
+    // ⇒ find_stream_info 一直等音频包不返回，表现为"首帧日志打完就不出图"。
+    // 上限直接用 i_init_timeout（live 流防卡死的那个参数，默认 0 = 不设上限）；
+    // avudp 上被它打断时不算失败：视频参数在 FLV 头/AVC 序列头里已经齐了，继续即可。
     if (avformat_find_stream_info(player->avformat_context, NULL) < 0) {
-        av_log(NULL, AV_LOG_ERROR, "failed to find stream info !\n"); goto done;
+        int nb = (int)player->avformat_context->nb_streams;
+        // 超时给得太短会连流都没解析出来（nb=0）：那种情况没法继续，照旧判失败
+        if (!use_avudp || nb == 0) {
+            av_log(NULL, AV_LOG_ERROR, "failed to find stream info !%s\n",
+                   use_avudp ? "（i_init_timeout 太短？）" : "");
+            goto done;
+        }
     }
+    // 被打断后必须重置：否则紧接着的 av_read_frame 一进去就判超时
+    player->read_timelast = av_gettime_relative();
 
     // set current audio & video stream
     player->astream_index = -1; init_stream(player, AVMEDIA_TYPE_AUDIO, player->audio_stream_cur);
