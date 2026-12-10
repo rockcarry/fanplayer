@@ -20,12 +20,17 @@ extern "C" {
 //   avudponffp2p://[<对端 uuid>@]<信令主机>[:端口][,...]     avudp on ffp2p，无 ip:port
 //     没有 @ = 本端是发端（server），有 @ = 本端是收端（client，@ 前是要连的摄像机 uuid）。
 //     p2p 下整条 URL 原样交给 avudp，本文件只追加 stream0/1/2；其余键透传给 ffp2p。
+//     另外默认追加 keyreq_delay:0,keyreq_int:600,keyreq_tries:30（启动期每 600ms 要一次 IDR，
+//     最多 18s，拿到关键帧就停）：p2p 的"链路已通"常常早于真实通路，默认那 3 次会瞬间打在空路上。
+//     URL 里自己写了 keyreq_* 就以用户的为准。
 //     dtoken（设备凭证）不写进 URL：用 avudpsrc_open() 的第 3 个参数给，
 //     文件里在 avudp_init 之后 avudp_set("dtoken") + avudp_set("i_state","1") 起链
 //     （init 只创建、不建链，这样凭证可以先到）。
 //
 // 编解码/帧率/采样率/声道全部来自发送端在 stream2（meta，AVUDP_TYPE_META）里随 I 帧
 // 重发的 SDP：收到后按里面的信息初始化 flv muxer，并按"帧率/采样率"推算音视频 pts。
+// SDP 之前先到的视频帧不再直接丢：先在内部缓存（从 I 帧开始、连续、有字节上限），SDP 一到
+// 就按到达顺序补进 muxer，所以首帧不用干等摄像机的下一个 I 帧；缓存放不下时仍退回"等下一个 I 帧"。
 typedef struct AVUDPSRC AVUDPSRC;
 
 // bufsize：FLV 环形缓冲的字节数（不含 AVUDPSRC 结构体本身），必须 >= AVUDP_MIN_BUFF_SIZE，

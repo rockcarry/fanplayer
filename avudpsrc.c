@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <pthread.h>
 
 #ifdef WIN32
@@ -30,6 +31,11 @@
 #define STREAM_AUDIO   0
 #define STREAM_VIDEO   1
 #define STREAM_META    2  // SDP
+
+// SDP 之前最多攒多少视频帧 / 多少字节。字节上限还会再被环形缓冲的一半压一次（open 里算），
+// 保证补进 muxer 时放得进环——撑爆环会触发 NEEDDROP，把后面活的帧一起丢掉。
+#define PRE_SDP_FRAMES 64
+#define PRE_SDP_BYTES  (192 * 1024)
 
 struct AVUDPSRC {
     #define FLAG_CLOSED   (1 << 0)
@@ -62,13 +68,30 @@ struct AVUDPSRC {
     // 首帧各段的到达时刻（ms，0 = 还没到）：open → sdp(meta) → 第一个关键帧进 muxer → avformat 读到首字节。
     // 出图慢的时候先看这三段，别在解码/渲染上瞎猜（dump 里打出来）。
     uint32_t open_ms, sdp_ms, key_ms, io_ms;
-    uint32_t key_drop_no_sdp;  // 关键帧比 SDP 先到 ⇒ 没有 muxer，只能丢（每丢一个就要等下一个 I 帧）
+    int64_t  open_us;   // open 时刻的墙钟（us），把相对毫秒换算成 HH:MM:SS.mmm
+    // 排"为什么 SDP 迟迟不到"用的两个原始到达时刻：第一个视频包、SDP 之前收到的第一个 I 帧。
+    //   I 早于 sdp 很多 ⇒ 发端确实按要求出过 IDR，只是它的 SDP 丢了/晚了（收端问题）；
+    //   I 和 sdp 同一时刻 ⇒ 发端在 SDP 之前根本没给过 IDR（发端问题，看摄像机日志）。
+    uint32_t first_vid_ms, first_i_ms;
+    uint32_t key_drop_no_sdp;   // 缓存溢出 / 放不下 ⇒ 这个 I 帧还是丢了，只能等下一个
+
+    // SDP 之前的视频帧缓存（见 pre_cache_*）：meta 流的 SDP 一到就按到达顺序补进 muxer，
+    // 省掉"丢一个 I 帧、再等摄像机的下一个 I 帧（GOP 多长等多久）"。
+    // 不变式：缓存一定从某个关键帧开始、之后连续到底（P 帧的参考链完整）。
+    uint8_t *pre_buf;           // 帧数据区（open 时单独 malloc，close 释放）
+    int      pre_size, pre_used, pre_count;
+    int      pre_lost;          // 溢出过 ⇒ 等下一个 I 帧再重新攒
+    struct { int off, len, key; } pre_idx[PRE_SDP_FRAMES];
+    uint32_t pre_sdp_frames;    // 从缓存补进 muxer 的帧数（dump 用）
 };
 
 static uint32_t avudpsrc_now_ms(void)
 {
     return (uint32_t)(av_gettime_relative() / 1000);
 }
+
+// 定义在文件末尾（dump 用）；收帧回调里也要用它打墙钟，所以先声明
+static const char* avudpsrc_lat_str(char *buf, int len, uint32_t t, uint32_t base, int64_t base_us);
 
 static int ringbuf_write(char *rbuf, int maxsize, int tail, char *src, int len)
 {
@@ -120,6 +143,61 @@ static void muxer_callback(void *cbctx, int cmd, uint8_t *buf, int len)
     }
 }
 
+/* ---------------- SDP 之前的视频帧缓存 ----------------
+ * 发端是"先 meta(SDP) 再 I 帧"，但两个流是各自独立跑的 UDP，顺序不保证：I 帧比 SDP 先到
+ * 时还没有 muxer，以前只能丢掉，然后干等摄像机的下一个 I 帧（GOP 多长等多久）——这是
+ * "出图慢"最典型的一段。现在先把视频帧攒起来，SDP 一到就按到达顺序补进 muxer，首帧不用再等。
+ *
+ * 不变式（破坏就会花屏）：
+ *   · 缓存一定从某个关键帧开始，之后再连续攒（P 帧没有参考帧，单独攒着也解不出来）；
+ *   · 一旦放不下就整段作废，等下一个 I 帧重新开始（pre_lost=1，期间的 P 帧不再进缓存）；
+ *   · 字节上限不超过环形缓冲的一半，补进 muxer 时不会把环撑爆而触发 NEEDDROP
+ *     （那会把后面活的帧一起丢掉，反而更糟）。
+ */
+static void video_feed(AVUDPSRC *s, uint8_t *buf, int len, int key)
+{
+    s->v_frames++; s->v_bytes += len;
+    s->v_pts = 1000 * s->v_frames / s->frate;
+    if (!(s->flags & FLAG_HDRRDY)) {
+        if (!key) return;  // 没有 IDR 之前不建头，P 帧留着也没用
+        s->muxer->video (s->muxer, buf, len, key, s->v_pts);  // 预喂：只为抓 SPS/PPS
+        s->muxer->header(s->muxer, "all");
+        s->flags |= FLAG_HDRRDY;
+    }
+    if (key && !s->key_ms) s->key_ms = avudpsrc_now_ms();
+    s->muxer->video(s->muxer, buf, len, key, s->v_pts);
+}
+
+// 返回 0 = 已缓存；-1 = 放不下（调用方按"整段作废"处理）
+static int pre_cache_add(AVUDPSRC *s, uint8_t *buf, int len, int key)
+{
+    if (!s->pre_buf || s->pre_count >= PRE_SDP_FRAMES || s->pre_used + len > s->pre_size) return -1;
+    memcpy(s->pre_buf + s->pre_used, buf, (size_t)len);
+    s->pre_idx[s->pre_count].off = s->pre_used;
+    s->pre_idx[s->pre_count].len = len;
+    s->pre_idx[s->pre_count].key = key;
+    s->pre_count++;
+    s->pre_used += len;
+    return 0;
+}
+
+static void pre_cache_flush(AVUDPSRC *s)
+{
+    int i, freeb;
+    if (!s->muxer) return;
+    for (i = 0; i < s->pre_count; i++) {
+        int len = s->pre_idx[i].len;
+        pthread_mutex_lock(&s->lock);
+        freeb = s->ring_size - s->ring_curr;
+        pthread_mutex_unlock(&s->lock);
+        if (freeb < len) break;  // 环里放不下就停：少补几帧，总比撑爆环把活的帧一起丢好
+        video_feed(s, s->pre_buf + s->pre_idx[i].off, len, s->pre_idx[i].key);
+    }
+    s->pre_sdp_frames = (uint32_t)i;
+    s->pre_count = s->pre_used = 0;
+    s->pre_lost  = 0;
+}
+
 // SDP 只关心几行：视频 rtpmap（H264/H265）、a=framerate、音频 rtpmap（MPEG4-GENERIC/PCMA 的 rate/ch）
 static void sdp_parse(AVUDPSRC *s, const char *sdp, int len)
 {
@@ -149,6 +227,28 @@ static void sdp_parse(AVUDPSRC *s, const char *sdp, int len)
            s->venc ? "h265" : "h264", s->aenc ? "aac" : "alaw", s->frate, s->arate, s->chnum, s->aac_info[0], s->aac_info[1]);
 }
 
+/* 首帧取证：把"第一条视频包"和"第一个 I 帧"各记一次，**不管 SDP 到没到**。
+ * 原来只在"SDP 还没到"那条分支里记，于是 SDP 先到的轮次 dump 里两项都是 "-" ——
+ * 而首帧优化最想看的恰恰是那些轮次（SDP 跟着 I 帧一起来）。 */
+static void mark_first(AVUDPSRC *s, int key, int len)
+{
+    char t1[32];
+    if (!s->first_vid_ms) {
+        s->first_vid_ms = avudpsrc_now_ms();
+        // 墙钟时刻打出来：和摄像机日志（有毫秒时间戳）逐条对齐，才看得出 IDR 是"没发"
+        // 还是"发了没到"。只打一次。
+        av_log(NULL, AV_LOG_WARNING, "avudp: first video packet at %s (%d B)%s\n",
+               avudpsrc_lat_str(t1, sizeof(t1), s->first_vid_ms, s->open_ms, s->open_us), len,
+               s->muxer ? "" : ", still waiting SDP");
+    }
+    if (key && !s->first_i_ms) {
+        s->first_i_ms = avudpsrc_now_ms();
+        av_log(NULL, AV_LOG_WARNING, "avudp: first I frame at %s (%d B)%s\n",
+               avudpsrc_lat_str(t1, sizeof(t1), s->first_i_ms, s->open_ms, s->open_us), len,
+               s->muxer ? "" : ", still waiting SDP");
+    }
+}
+
 /* ---------------- avudp 收帧回调（lowlevel 线程，不能阻塞） ---------------- */
 static long avudp_frame(void *cbctx, int type, const void *evp)
 {
@@ -161,12 +261,16 @@ static long avudp_frame(void *cbctx, int type, const void *evp)
     uint8_t *buf = (uint8_t*)ev->packet_buf;
     int      len = ev->packet_len;
 
+    if (ev->stream == STREAM_VIDEO) mark_first(s, ev->packet_type == AVUDP_PKT_KEY, len);
+
     if (ev->stream == STREAM_META) {
         if (!(s->flags & FLAG_SDPRDY)) {
             s->flags |= FLAG_SDPRDY;
             s->sdp_ms = avudpsrc_now_ms();
             sdp_parse(s, (const char*)buf, len);
             if (!s->muxer) s->muxer = flvmuxer_init(s->aenc, s->aac_info, s->venc, s->frate, muxer_callback, s);
+            // SDP 之前先到的视频帧：muxer 建好就立刻补进去（第一帧一定是 I 帧，见 pre_cache_*）
+            pre_cache_flush(s);
         }
     } else if (ev->stream == STREAM_AUDIO && s->muxer) {
         s->a_frames++; s->a_bytes += len;
@@ -174,25 +278,27 @@ static long avudp_frame(void *cbctx, int type, const void *evp)
         else         s->a_pts = 1000 * s->a_bytes / (sizeof(int16_t) * s->chnum) / s->arate;
         s->muxer->audio(s->muxer, buf, len, 0, s->a_pts);
     } else if (ev->stream == STREAM_VIDEO && s->muxer) {
-        int key = (ev->packet_type == AVUDP_PKT_KEY);
-        s->v_frames++; s->v_bytes += len;
-        s->v_pts = 1000 * s->v_frames / s->frate;
-        if (!(s->flags & FLAG_HDRRDY)) {
-            if (!key) return 0;  // 没有 IDR 之前不建头，P 帧留着也没用
-            s->muxer->video (s->muxer, buf, len, key, s->v_pts);  // 预喂：只为抓 SPS/PPS
-            s->muxer->header(s->muxer, "all");
-            s->flags |= FLAG_HDRRDY;
-        }
-        if (key && !s->key_ms) s->key_ms = avudpsrc_now_ms();
-        s->muxer->video(s->muxer, buf, len, key, s->v_pts);
+        video_feed(s, buf, len, ev->packet_type == AVUDP_PKT_KEY);
     } else if (ev->stream == STREAM_VIDEO) {
-        // 关键帧比 meta(SDP) 先到 ⇒ 没有 muxer，这一帧只能丢。发端是"先 SDP 再 I 帧"，
-        // 所以只有 SDP 丢包/乱序时才会走到这里；丢一个 I 帧就得等下一个（GOP 多长等多久）。
-        // 计个数，dump 里能看出来（这是"打开慢"最典型的来源）。
-        if (ev->packet_type == AVUDP_PKT_KEY) {
-            s->key_drop_no_sdp++;
-            if (s->key_drop_no_sdp == 1)
-                av_log(NULL, AV_LOG_WARNING, "avudp: key frame before SDP, dropped (wait next I frame)\n");
+        // 还没有 SDP/muxer：先攒着（见 pre_cache_*），别再丢一个 I 帧等下一个 GOP。
+        // 来了新 I 帧就从头攒（旧的 P 帧引用链已经断了）；溢出则整段作废、等下一个 I 帧。
+        int key = (ev->packet_type == AVUDP_PKT_KEY);
+        if (key) {
+            s->pre_count = s->pre_used = 0;
+            s->pre_lost  = 0;
+            if (pre_cache_add(s, buf, len, 1) != 0) {
+                s->pre_lost = 1;   // 这帧本身都放不下（或没分到内存）⇒ 还是得等下一个
+                s->key_drop_no_sdp++;
+                if (s->key_drop_no_sdp == 1)
+                    av_log(NULL, AV_LOG_WARNING, "avudp: pre-SDP cache too small for a %d B I frame, "
+                           "dropped, wait next\n", len);
+            }
+        } else if (s->pre_count > 0 && !s->pre_lost) {
+            if (pre_cache_add(s, buf, len, 0) != 0) {
+                // P 帧放不下：整段作废（留着会缺参考帧），等下一个 I 帧
+                s->pre_count = s->pre_used = 0;
+                s->pre_lost  = 1;
+            }
         }
     }
 
@@ -462,12 +568,27 @@ AVUDPSRC* avudpsrc_open(const char *url, int bufsize, const char *dtoken)
     s->ring_buff = (uint8_t*)(s + 1);
     s->ring_size = bufsize;
     s->open_ms   = avudpsrc_now_ms();  // 首帧计时的起点
+    s->open_us   = av_gettime();       // 墙钟起点（只用于把相对时间打印成时分秒）
+    // SDP 之前的视频帧缓存：字节上限压到环形缓冲的一半，保证补进 muxer 时放得进环
+    s->pre_size  = bufsize / 2 < PRE_SDP_BYTES ? bufsize / 2 : PRE_SDP_BYTES;
+    s->pre_buf   = (uint8_t*)malloc((size_t)s->pre_size);
+    if (!s->pre_buf) s->pre_size = 0;  // 没分到内存就退回"丢帧等下一个 I 帧"
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init (&s->cond, NULL);
 
     if (p2p) {
         // p2p：整条 URL 原样交给 avudp（它是 avudp 的参数串，不是 ip:port）
-        int n = snprintf(params, sizeof(params), "%s,stream0:aac,stream1:h264,stream2:meta", url);
+        // 启动期"要 IDR"的默认配置是 keyreq_delay 200 / keyreq_int 400 / keyreq_tries 3，
+        // 到期时刻从 avudp_init 起算 ⇒ p2p 的 dest 一出现（往往只是 relay 腿 READY、真实通路还没有）
+        // 这三次就瞬间全发完，之后不再重试。于是发端那次 IDR 打在空路上，收端只能等摄像机
+        // 自然 I 帧（GOP 2~4s）—— 首帧慢的主因。这里改成"每 600ms 要一次，最多 18s，拿到关键帧就停"：
+        // 真实通路一通，下一条 REQ 就能把 IDR 要回来。URL 里显式写了 keyreq_* 就尊重用户配置。
+        int n = snprintf(params, sizeof(params), "%s,stream0:aac,stream1:h264,stream2:meta%s%s", url,
+                         strstr(url, "keyreq_") ? "" : ",keyreq_delay:0,keyreq_int:600,keyreq_tries:30",
+                         // 重组槽默认只有 2 个（avudp reasm 上限 16）：p2p 刚通时一次 40KB 的 I 帧
+                         // 就是 40 个分片，和音频帧交错进来很容易把槽占满 ⇒ 整帧被 evict（日志里
+                         // wait_key ... reason=evict），只能等下一个 I 帧（GOP 1.3~3s）。给 8 个槽。
+                         strstr(url, "reasm:")   ? "" : ",reasm:8");
         if (n < 0 || n >= (int)sizeof(params)) {
             av_log(NULL, AV_LOG_ERROR, "avudp: p2p url too long");
             goto fail;
@@ -519,8 +640,10 @@ AVUDPSRC* avudpsrc_open(const char *url, int bufsize, const char *dtoken)
     }
 
 do_init:
-    av_log(NULL, AV_LOG_INFO, "avudp: open url: %s\n", url);
-    av_log(NULL, AV_LOG_INFO, "avudp: params: %s, ring %d B\n", params, s->ring_size);
+    // 这几条用 WARNING 而不是 INFO：player_init 把 av_log 级别压到了 AV_LOG_WARNING，
+    // 打 INFO 在播放器里一条都看不到（排查"打开后没画面"时最需要的就是这几行）。
+    av_log(NULL, AV_LOG_WARNING, "avudp: open url: %s\n", url);
+    av_log(NULL, AV_LOG_WARNING, "avudp: params: %s, ring %d B\n", params, s->ring_size);
 
     s->avudp = avudp_init(params, avudp_frame, s);
     if (!s->avudp) {
@@ -534,7 +657,7 @@ do_init:
                 av_log(NULL, AV_LOG_ERROR, "avudp: p2p set dtoken failed\n");
                 goto fail;
             }
-            av_log(NULL, AV_LOG_INFO, "avudp: p2p dtoken set\n");
+            av_log(NULL, AV_LOG_WARNING, "avudp: p2p dtoken set\n");
         } else {
             av_log(NULL, AV_LOG_WARNING, "avudp: p2p 没有 dtoken（靠 URL 里的 local:<uuid> 建链）\n");
         }
@@ -542,9 +665,9 @@ do_init:
             av_log(NULL, AV_LOG_ERROR, "avudp: p2p start (i_state=1) failed\n");
             goto fail;
         }
-        av_log(NULL, AV_LOG_INFO, "avudp: p2p start, waiting for peer\n");
+        av_log(NULL, AV_LOG_WARNING, "avudp: p2p start, waiting for peer\n");
     }
-    // 注意：mux 不在这里开。要等 meta 流的 SDP + 第一个关键帧（见 mux_maybe_open），
+    // 注意：mux 不在这里开。要等 meta 流的 SDP（SDP 之前先到的视频帧由 pre_cache_* 攒着），
     // 否则 flvmuxer 第一次 video() 收到的是 P 帧，写不出 avcC 序列头。
     return s;
 
@@ -574,29 +697,50 @@ void avudpsrc_close(AVUDPSRC **psrc)
 
     pthread_cond_destroy (&s->cond);
     pthread_mutex_destroy(&s->lock);
+    free(s->pre_buf);
     free(s); *psrc = NULL;
 }
 
-// 首帧各段相对 open 的毫秒数；还没到就写 "-"（value 是绝对时刻，0 = 没有）
-static const char* avudpsrc_lat_str(char *buf, int len, uint32_t t, uint32_t base)
+// 首帧各段：墙钟时刻（HH:MM:SS.mmm，便于和摄像机 logcat 对齐）+ 相对 open 的毫秒数。
+// 还没到就写 "-"（value 是绝对时刻，0 = 没有）。
+static const char* avudpsrc_lat_str(char *buf, int len, uint32_t t, uint32_t base, int64_t base_us)
 {
-    if (!t) snprintf(buf, (size_t)len, "-");
-    else    snprintf(buf, (size_t)len, "+%ums", (unsigned)(t - base));
+    if (!t) { snprintf(buf, (size_t)len, "-"); return buf; }
+    {
+        int64_t    us = base_us + (int64_t)(t - base) * 1000;
+        time_t     tt = (time_t)(us / 1000000);
+        struct tm *lt = localtime(&tt);
+
+        if (!lt) { snprintf(buf, (size_t)len, "+%ums", (unsigned)(t - base)); return buf; }
+        snprintf(buf, (size_t)len, "%02d:%02d:%02d.%03d +%ums",
+                 lt->tm_hour, lt->tm_min, lt->tm_sec, (int)((us / 1000) % 1000),
+                 (unsigned)(t - base));
+    }
     return buf;
 }
 
 void avudpsrc_dump(AVUDPSRC *src, int page, char *str, int len)
 {
-    char s1[24], s2[24], s3[24];
+    char s1[32], s2[32], s3[32], s4[32], s5[32];
+    int  off;
     if (!src || !str || len <= 0) return;
-    snprintf(str, (size_t)len,
+    off = snprintf(str, (size_t)len,
              "avudp: a=%lld(%lld B) v=%lld(%lld B) drops=%lld io=%lld(%lld B)\n"
-             "avudp lat: sdp %s, key %s, io %s, key drop(no sdp) %u\n",
+             "avudp lat: sdp %s, key %s, io %s, dropped(no sdp) %u, pre-sdp flush %u\n"
+             "avudp lat2: first vid %s, first I %s\n",
              (long long)src->a_frames, (long long)src->a_bytes,
              (long long)src->v_frames, (long long)src->v_bytes,
              (long long)src->drops, (long long)src->io_reads, (long long)src->io_bytes,
-             avudpsrc_lat_str(s1, sizeof(s1), src->sdp_ms, src->open_ms),
-             avudpsrc_lat_str(s2, sizeof(s2), src->key_ms, src->open_ms),
-             avudpsrc_lat_str(s3, sizeof(s3), src->io_ms , src->open_ms),
-             src->key_drop_no_sdp);
+             avudpsrc_lat_str(s1, sizeof(s1), src->sdp_ms, src->open_ms, src->open_us),
+             avudpsrc_lat_str(s2, sizeof(s2), src->key_ms, src->open_ms, src->open_us),
+             avudpsrc_lat_str(s3, sizeof(s3), src->io_ms , src->open_ms, src->open_us),
+             src->key_drop_no_sdp, src->pre_sdp_frames,
+             avudpsrc_lat_str(s4, sizeof(s4), src->first_vid_ms, src->open_ms, src->open_us),
+             avudpsrc_lat_str(s5, sizeof(s5), src->first_i_ms  , src->open_ms, src->open_us));
+    if (off < 0) return;
+    if (off >= len) return; // snprintf 返回的是"本可以写多长"，可能已经超了
+    // avudp 自己的统计接在后面：keyreq tx/rx 与 keep tx/rx/ack 是判断
+    // "IDR 请求/心跳到底有没有到对端"的唯一直接证据（链路单向丢包时二者会分叉）。
+    if (src->avudp)
+        avudp_dump_buffer(src->avudp, str + off, len - off, 1);
 }

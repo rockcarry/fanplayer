@@ -798,7 +798,7 @@ void player_dump(void *ctx, char *str, int len, int page)
 
     // avudp 收流源：帧数 + 首帧各段耗时（sdp/key/io 相对 open）
     if (player->avudpsrc) {
-        char sbuf[256];
+        char sbuf[2048];
         size_t l;
         avudpsrc_dump((AVUDPSRC*)player->avudpsrc, 0, sbuf, sizeof(sbuf));
         l = strlen(sbuf);
