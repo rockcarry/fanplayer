@@ -9,6 +9,7 @@
 #include "recorder.h"
 #include "ffrender.h"
 #include "avudpsrc.h"
+#include "ffrdpsrc.h"
 #include "fanplayer.h"
 
 #include "libavutil/avutil.h"
@@ -91,6 +92,7 @@ typedef struct {
 
     int      use_avio;             // w  use avio
     void    *avudpsrc;             // avudp 拉流源（avudp:// 时非 NULL）
+    void    *ffrdpsrc;             // ffrdp 拉流源（ffrdponffp2p:// 时非 NULL）
     char     p2p_dtoken[128];      // w  p2p 设备凭证（init_params 的 ffp2p_dtoken:，空 = 没有）
 
     char         hwdec_str[32];
@@ -267,6 +269,7 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     AVDictionary *opts      = NULL;
     int           use_avio  = player->use_avio;
     int           use_avudp = 0;
+    int           use_ffrdp = 0;
     int           ret       = -1;
     char vsize[64], frate[64];
 
@@ -277,6 +280,7 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     if (avioctx                 ) avio_context_free   (&avioctx                 );
     if (player->hwdec_devctx    ) av_buffer_unref     (&player->hwdec_devctx    );
     if (player->avudpsrc        ) avudpsrc_close  ((AVUDPSRC**)&player->avudpsrc);
+    if (player->ffrdpsrc        ) ffrdpsrc_close  ((FFRDPSRC**)&player->ffrdpsrc);
     if (!prepare) return 0;
 
     // open input file
@@ -308,6 +312,19 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
         player->avudpsrc = avudpsrc_open(player->url, use_avudp, player->p2p_dtoken);
         if (!player->avudpsrc) { av_log(NULL, AV_LOG_ERROR, "failed to open avudp url: %s !\n", player->url); goto done; }
     }
+    // ffrdp on ffp2p：同样是"先建收流源（内部 mux FLV），再让 avformat 从它的 avio 读"，
+    // 区别只在传输层是 ffrdp 的可靠有序流（TLV 分帧在 ffrdpsrc.c 里）。
+    // 直连只认 ffrdp://（ffrdpsrc 进库前翻成 ffrdpc://），p2p 用 ffrdponffp2p://。
+    // 注意长度：strlen("ffrdponffp2p://") = 15，
+    // 写 16 会把 scheme 后的第一个字符（如 uuid 的 '9'）跟字面量的 '\0' 比 ⇒ p2p URL 永远不命中。
+    if (strncmp(player->url, "ffrdponffp2p://", 15) == 0
+        || strncmp(player->url, "ffrdp://", 8) == 0) {
+        int bufsize = use_avio > FFRDP_MIN_BUFF_SIZE ? use_avio : FFRDP_MIN_BUFF_SIZE;
+        use_ffrdp = 1;
+        use_avio  = FFRDP_MIN_AVIO_SIZE;
+        player->ffrdpsrc = ffrdpsrc_open(player->url, bufsize, player->p2p_dtoken);
+        if (!player->ffrdpsrc) { av_log(NULL, AV_LOG_ERROR, "failed to open ffrdp url: %s !\n", player->url); goto done; }
+    }
 
     while (1) {
         // allocate avformat_context
@@ -323,13 +340,15 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
         player->read_timeout  = player->init_timeout ? player->init_timeout * 1000 : -1;
 
         if (use_avio) {
-            void *read_cb = use_avudp ? avudpsrc_avio_read_cb : avio_read_callback;
-            void *seek_cb = use_avudp ? NULL                  : avio_seek_callback;
+            void *read_cb = use_ffrdp ? (void*)ffrdpsrc_avio_read_cb
+                          : use_avudp ? (void*)avudpsrc_avio_read_cb : avio_read_callback;
+            void *seek_cb = (use_avudp || use_ffrdp) ? NULL : avio_seek_callback;
             uint8_t *buf = av_malloc(use_avio);
             if (!buf) { av_log(NULL, AV_LOG_ERROR, "failed to alloc avio buffer !\n"); goto done; }
             player->avformat_context->pb = avio_alloc_context(buf, use_avio, 0, NULL, read_cb, NULL, seek_cb);
             if (!player->avformat_context->pb) { av_free(buf); av_log(NULL, AV_LOG_ERROR, "failed to alloc avio context !\n"); goto done; }
-            player->avformat_context->pb->opaque = player->avudpsrc ? player->avudpsrc : player;
+            player->avformat_context->pb->opaque = player->ffrdpsrc ? player->ffrdpsrc
+                                                 : player->avudpsrc ? player->avudpsrc : player;
         }
         if (avformat_open_input(&player->avformat_context, player->url, NULL, &opts) != 0) { // if failed, no need call avformat_free_context
             av_usleep(100 * 1000);
@@ -350,9 +369,9 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     if (avformat_find_stream_info(player->avformat_context, NULL) < 0) {
         int nb = (int)player->avformat_context->nb_streams;
         // 超时给得太短会连流都没解析出来（nb=0）：那种情况没法继续，照旧判失败
-        if (!use_avudp || nb == 0) {
+        if ((!(use_avudp || use_ffrdp)) || nb == 0) {
             av_log(NULL, AV_LOG_ERROR, "failed to find stream info !%s\n",
-                   use_avudp ? "（i_init_timeout 太短？）" : "");
+                   (use_avudp || use_ffrdp) ? "（i_init_timeout 太短？）" : "");
             goto done;
         }
     }
@@ -582,6 +601,7 @@ static void player_state(void *ctx, int state)
     switch (state) {
     case 0: case 4:
         avudpsrc_abort(player->avudpsrc);
+        ffrdpsrc_abort(player->ffrdpsrc);
         player_update_status(player, 0xFFFFFFFF, PS_CLOSE);
         if (player->avdemux_thread) { pthread_join(player->avdemux_thread, NULL); player->avdemux_thread = (pthread_t)NULL; } // wait avdemux thread exit
         player_update_status(player, 0xFFFFFFFF, 0);
@@ -814,6 +834,16 @@ void player_dump(void *ctx, char *str, int len, int page)
         char sbuf[2048];
         size_t l;
         avudpsrc_dump((AVUDPSRC*)player->avudpsrc, 0, sbuf, sizeof(sbuf));
+        l = strlen(sbuf);
+        if (l) sbuf[l - 1] = '\0'; // dump 自带换行，去掉；DUMP 会补
+        DUMP("%s", sbuf);
+    }
+
+    // ffrdp 收流源：帧数 + 首帧各段耗时（sdp/key/io 相对 open）
+    if (player->ffrdpsrc) {
+        char sbuf[2048];
+        size_t l;
+        ffrdpsrc_dump((FFRDPSRC*)player->ffrdpsrc, 0, sbuf, sizeof(sbuf));
         l = strlen(sbuf);
         if (l) sbuf[l - 1] = '\0'; // dump 自带换行，去掉；DUMP 会补
         DUMP("%s", sbuf);

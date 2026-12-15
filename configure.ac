@@ -77,6 +77,14 @@ AC_MSG_NOTICE("using libffhttpd version $LIBFFHTTPD_VERSION")
 CFLAGS="$CFLAGS `$PKG_CONFIG libffhttpd --cflags`"
 LDFLAGS="$LDFLAGS `$PKG_CONFIG libffhttpd --libs`"
 
+# ffrdp 拉流源（ffrdponffp2p://）。SDK 里只有 .a，依赖要 --static 展开
+# （Requires.private: libffp2p ⇒ -lffp2p -lcjson ...）；Linux 上 libssl 等也是 .a。
+PKG_CHECK_MODULES(LIBFFRDP, [libffrdp >= 2.0.0])
+LIBFFRDP_VERSION=`$PKG_CONFIG libffrdp --modversion`
+AC_MSG_NOTICE("using ffrdp version $LIBFFRDP_VERSION")
+CFLAGS="$CFLAGS `$PKG_CONFIG libffrdp --cflags`"
+LDFLAGS="$LDFLAGS `$PKG_CONFIG --libs --static libffrdp`"
+
 # Checks for host enviroment
 AC_CANONICAL_HOST
 case $host_os in

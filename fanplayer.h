@@ -71,7 +71,12 @@ enum {
 //   avudponffp2p://[<对端 uuid>@]<信令主机>[:端口][,...]   avudp on ffp2p（无 ip:port）
 //       没有 @ = 发端（server），有 @ = 收端（client，@ 前是要连的摄像机 uuid）；
 //       凭证用 init_params 的 ffp2p_dtoken: 给（不进 URL）；p2p 是 1:1，不支持组播。
-// 注意：走 avudp / p2p 时环形缓冲固定为 256KB（i_use_avio 只用来调大它，不用设也照样能播）。
+//   ffrdponffp2p://<对端 uuid>@<信令主机>[:端口][,...]   ffrdp 可靠流 on ffp2p（只会是收端）
+//       @ 前是要连的摄像机 uuid；帧格式（TLV）/SDP 规则见 ffrdpsrc.h。凭证同上（ffp2p_dtoken:）。
+//       连上立刻发 KEYREQ 要 IDR（服务端收到就转 vcap_request_idr），不用等下一个自然 I 帧。
+//   ffrdp://<ip>:<端口>   ffrdp 直连收流（收端角色固定，进库前由 ffrdpsrc 翻成 ffrdpc://）。
+//       服务端是 ipcam-app 的 ffrdpd，s_url=ffrdp://0.0.0.0:<端口>；不补 mss、不用凭证。
+// 注意：走 avudp / p2p / ffrdp 时环形缓冲固定为 256KB（i_use_avio 只用来调大它，不用设也照样能播）。
 void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx);
 void  player_exit(void *ctx);
 
