@@ -102,6 +102,14 @@ enum {
 void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx);
 void  player_exit(void *ctx);
 
+// 应用回调对接 helper：把 fanplayer 的 dxva2 零拷贝请求转给渲染端（libhw vdev），在 PFN_PLAYER_CB 中
+// 直接转发这两个消息即可：
+//   case PLAYER_VDEV_GET_D3D_DEVMGR:
+//   case PLAYER_VDEV_POST_SURFACE:
+//       return player_vdev_handle_dxva2_hwaccel(app->vdev, msg, buf, len);
+// 返回 1 成功 / 0 失败（失败时 fanplayer 自动回退软件下载渲染）。
+long  player_vdev_handle_dxva2_hwaccel(void *vdev, int msg, void *buf, int len);
+
 long  player_set (void *ctx, char *key, void *val);
 long  player_get (void *ctx, char *key, void *val);
 void  player_dump(void *ctx, char *str, int len, int page);

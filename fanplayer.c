@@ -13,6 +13,9 @@
 #include "ffrdpsrc.h"
 #include "datarate.h"
 #include "fanplayer.h"
+#ifdef WITH_LIBHW
+#include "libhw/vdev.h"
+#endif
 
 #include "libavutil/avutil.h"
 #include "libavutil/avstring.h"
@@ -269,6 +272,36 @@ static int hwdec_create_dxva2_shared(PLAYER *player)
     return 0;
 }
 #endif
+
+long player_vdev_handle_dxva2_hwaccel(void *vdev, int msg, void *buf, int len)
+{
+#ifdef WITH_LIBHW
+    if (!vdev) return 0;
+    if (msg == PLAYER_VDEV_GET_D3D_DEVMGR) {
+        if (!buf || len < (int)sizeof(void*)) return 0;
+        void *devmgr = NULL;
+        if (vdev_get(vdev, VDEV_KEY_D3D_DEVMGR, &devmgr) == 0 && devmgr) {
+            *(void**)buf = devmgr;
+            return 1;
+        }
+        return 0;
+    }
+    if (msg == PLAYER_VDEV_POST_SURFACE) {
+        (void)len;
+        EXTERNAL_SURFACE *ext = buf;
+        if (!ext || !ext->surface) return 0;
+        if (vdev_post_surface(vdev, 0, ext->surface, ext->width, ext->height,
+                              ext->src_x, ext->src_y, ext->src_w, ext->src_h, ext->stretch) != 0) {
+            return 0; // 失败由 fanplayer 回退软件下载路径
+        }
+        vdev_render(vdev);
+        return 1;
+    }
+#else
+    (void)vdev; (void)msg; (void)buf; (void)len;
+#endif
+    return 0;
+}
 
 static int init_stream(PLAYER *player, enum AVMediaType type, int sel) {
     int idx = -1, cur = -1, ret, i;

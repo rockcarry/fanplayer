@@ -409,41 +409,21 @@ static long my_player_cb(void *cbctx, int msg, void *buf, int len)
         vdev_unlock(app->vdev, 0);
         vdev_render(app->vdev);
         break;
-    case PLAYER_VDEV_GET_D3D_DEVMGR: {
-#ifdef WIN32
-            // dxva2 零拷贝：把 libhw vdev 的 D3D9 设备上创建的 IDirect3DDeviceManager9 交给 fanplayer
-            if (!app->vdev || !buf || len < (int)sizeof(void*)) return 0;
-            void *devmgr = NULL;
-            if (vdev_get(app->vdev, VDEV_KEY_D3D_DEVMGR, &devmgr) == 0 && devmgr) {
-                *(void**)buf = devmgr;
-                return 1;
-            }
-#endif
-        }
-        break;
+    case PLAYER_VDEV_GET_D3D_DEVMGR:
     case PLAYER_VDEV_POST_SURFACE: {
-#ifdef WIN32
-            // dxva2 零拷贝：外部解码表面（IDirect3DSurface9*）直接提交 vdev GPU 呈现
-            EXTERNAL_SURFACE *ext = buf;
-            if (!app->vdev || !ext || !ext->surface) return 0;
-            if (vdev_post_surface(app->vdev, 0, ext->surface, ext->width, ext->height,
-                                  ext->src_x, ext->src_y, ext->src_w, ext->src_h, ext->stretch) != 0) {
-                return 0; // fallback to fanplayer software download path
+        long ret = player_vdev_handle_dxva2_hwaccel(app->vdev, msg, buf, len);
+        if (ret && msg == PLAYER_VDEV_POST_SURFACE) {
+            static int zc_logged = 0;
+            if (!zc_logged) {
+                EXTERNAL_SURFACE *ext = buf;
+                zc_logged = 1;
+                printf("dxva2 zero-copy: external surface %dx%d (crop %dx%d) rendered by vdev\n",
+                    ext->width, ext->height, ext->src_w, ext->src_h);
+                fflush(stdout);
             }
-            vdev_render(app->vdev);
-            {
-                static int zc_logged = 0;
-                if (!zc_logged) {
-                    zc_logged = 1;
-                    printf("dxva2 zero-copy: external surface %dx%d (crop %dx%d) rendered by vdev\n",
-                        ext->width, ext->height, ext->src_w, ext->src_h);
-                    fflush(stdout);
-                }
-            }
-            return 1;
-#endif
         }
-        break;
+        return ret;
+    }
 #endif
     }
     return 0;
