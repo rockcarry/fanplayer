@@ -25,6 +25,7 @@ typedef struct {
 // PLAYER_VDEV_POST_SURFACE buf: 外部解码表面直接提交渲染（零拷贝，DXVA2 等）
 typedef struct {
     void *surface;           // external surface handle (Windows/DXVA2: IDirect3DSurface9*)
+                             // NULL: 仅更新已提交外部帧的裁剪/填充参数（暂停时 zoom/stretch），不重新上传
     int   width, height;     // video display width/height (source pixel coordinates origin 0,0)
     int   src_x, src_y;      // source crop rect in video pixels (zoom)
     int   src_w, src_h;

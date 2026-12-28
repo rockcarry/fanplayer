@@ -84,6 +84,10 @@ typedef struct {
     pthread_mutex_t    lock;
     AVFrame           *last_frame;
 
+    // last hard-decoded external frame state (for paused zoom/stretch update without re-upload)
+    int                hw_ext_active;
+    int                hw_vw, hw_vh, hw_align;
+
     char snapshot[PATH_MAX];
 } RENDER;
 
@@ -285,12 +289,10 @@ static void render_setup_srcrect(AVFrame *video, int x, int y, int w, int h, uin
     }
 }
 
-static void render_calc_src_rect(RENDER *render, AVFrame *video, int *pcx, int *pcy, int *pcw, int *pch)
+static void render_clamp_src_rect(RENDER *render, int vw, int vh, int align, int *pcx, int *pcy, int *pcw, int *pch)
 {
-    int vw = video->width, vh = video->height;
     int cx = 0, cy = 0, cw = vw, ch = vh;
     if ((render->flags & FLAG_SRCRECT) && vw > 0 && vh > 0) {
-        int align = render_rect_align(video);
         int x = render->src_rect_x, y = render->src_rect_y, w = render->src_rect_w, h = render->src_rect_h;
         if (x < 0) x = 0;
         if (y < 0) y = 0;
@@ -305,6 +307,11 @@ static void render_calc_src_rect(RENDER *render, AVFrame *video, int *pcx, int *
         if (w >= 16 && h >= 16 && (w != vw || h != vh)) { cx = x; cy = y; cw = w; ch = h; }
     }
     *pcx = cx; *pcy = cy; *pcw = cw; *pch = ch;
+}
+
+static void render_calc_src_rect(RENDER *render, AVFrame *video, int *pcx, int *pcy, int *pcw, int *pch)
+{
+    render_clamp_src_rect(render, video->width, video->height, render_rect_align(video), pcx, pcy, pcw, pch);
 }
 
 static void render_video_sync(RENDER *render, AVFrame *video, int drop)
@@ -335,6 +342,7 @@ static void render_video_sync(RENDER *render, AVFrame *video, int drop)
 static int render_video_draw_sw(RENDER *render, AVFrame *video)
 {
     if (!video || video->width <= 0 || video->height <= 0 || (!video->data[0] && !video->data[3])) return 0;
+    render->hw_ext_active = 0; // software path takes over the surface (vdev_lock drops external frame)
     int cx, cy, cw, ch;
     render_calc_src_rect(render, video, &cx, &cy, &cw, &ch);
 
@@ -395,6 +403,21 @@ static void render_redraw_locked(RENDER *render)
         render_video_draw_sw(render, render->last_frame);
 }
 
+// 暂停时当前显示的是外部解码帧（零拷贝）：只更新裁剪/填充参数并重绘，无需重新上传帧
+static int render_hw_update(RENDER *render)
+{
+    if (!render->hw_ext_active || render->hw_vw <= 0 || render->hw_vh <= 0) return 0;
+    int cx, cy, cw, ch;
+    render_clamp_src_rect(render, render->hw_vw, render->hw_vh, render->hw_align, &cx, &cy, &cw, &ch);
+    EXTERNAL_SURFACE ext = {0};
+    ext.surface = NULL;
+    ext.width   = render->hw_vw;
+    ext.height  = render->hw_vh;
+    ext.src_x   = cx; ext.src_y = cy; ext.src_w = cw; ext.src_h = ch;
+    ext.stretch = !!(render->flags & FLAG_STRETCH);
+    return render->callback(render->cbctx, PLAYER_VDEV_POST_SURFACE, &ext, sizeof(ext)) ? 1 : 0;
+}
+
 // 渲染一帧视频。hw=1 时优先走硬解零拷贝路径：把外部解码表面（DXVA2 的 IDirect3DSurface9*）
 // 交给应用/渲染端直接呈现，成功（或 drop）返回 1；不支持或提交失败返回 0，由调用方回退下载路径。
 // hw=0 走软件 sws 路径，有效帧返回 1，无效帧返回 0。
@@ -408,13 +431,21 @@ int render_video(void *ctx, AVFrame *video, int npkt, int hw)
     if (hw) {
         if (!drop) {
             EXTERNAL_SURFACE ext = {0};
+            int ok = 0;
+            pthread_mutex_lock(&render->lock);
             render_calc_src_rect(render, video, &ext.src_x, &ext.src_y, &ext.src_w, &ext.src_h);
             ext.surface = video->data[3];
             ext.width   = video->width;
             ext.height  = video->height;
             ext.stretch = !!(render->flags & FLAG_STRETCH);
-            if (!ext.surface) return 0;
-            if (!render->callback(render->cbctx, PLAYER_VDEV_POST_SURFACE, &ext, sizeof(ext))) return 0;
+            if (ext.surface && render->callback(render->cbctx, PLAYER_VDEV_POST_SURFACE, &ext, sizeof(ext))) {
+                render->hw_ext_active = 1;
+                render->hw_vw = video->width; render->hw_vh = video->height;
+                render->hw_align = render_rect_align(video);
+                ok = 1;
+            }
+            pthread_mutex_unlock(&render->lock);
+            if (!ok) return 0;
         }
         render_video_sync(render, video, drop);
         return 1;
@@ -480,7 +511,7 @@ long render_set(void *ctx, char *key, void *val)
         render->src_rect_x = x; render->src_rect_y = y; render->src_rect_w = w; render->src_rect_h = h;
         render->flags |= FLAG_UPDATE;
         pthread_mutex_lock(&render->lock);
-        render_redraw_locked(render);
+        if (!render_hw_update(render)) render_redraw_locked(render);
         pthread_mutex_unlock(&render->lock);
     }
     else if (strcmp(key, PLAYER_KEY_STRETCH) == 0) {
@@ -488,12 +519,12 @@ long render_set(void *ctx, char *key, void *val)
         else render->flags &= ~FLAG_STRETCH;
         render->flags |= FLAG_UPDATE;
         pthread_mutex_lock(&render->lock);
-        render_redraw_locked(render);
+        if (!render_hw_update(render)) render_redraw_locked(render);
         pthread_mutex_unlock(&render->lock);
     }
     else if (strcmp(key, PLAYER_KEY_REDRAW) == 0) {
         pthread_mutex_lock(&render->lock);
-        render_redraw_locked(render);
+        if (!render_hw_update(render)) render_redraw_locked(render);
         pthread_mutex_unlock(&render->lock);
     }
     else if (strcmp(key, PLAYER_KEY_SNAPSHOT) == 0 && val) {

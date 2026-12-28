@@ -188,6 +188,7 @@ static void avlog_callback(void *ptr, int level, const char *fmt, va_list vl) {
 static int interrupt_callback(void *param)
 {
     PLAYER *player = (PLAYER*)param;
+    if (player->status & PS_CLOSE) return AVERROR_EOF; // 关闭时立即打断阻塞中的网络 I/O
     if (player->read_timeout == -1) return 0;
     return av_gettime_relative() - player->read_timelast > player->read_timeout ? AVERROR_EOF : 0;
 }
@@ -297,7 +298,16 @@ long player_vdev_handle_dxva2_hwaccel(void *vdev, int msg, void *buf, int len)
     if (msg == PLAYER_VDEV_POST_SURFACE) {
         (void)len;
         EXTERNAL_SURFACE *ext = buf;
-        if (!ext || !ext->surface) return 0;
+        if (!ext || !ext->surface) {
+            // surface == NULL: 仅更新当前外部帧的裁剪/填充参数（暂停时 zoom/stretch），不重新上传
+            if (!ext) return 0;
+            if (vdev_post_surface(vdev, 0, NULL, ext->width, ext->height,
+                                  ext->src_x, ext->src_y, ext->src_w, ext->src_h, ext->stretch) != 0) {
+                return 0;
+            }
+            vdev_render(vdev);
+            return 1;
+        }
         if (vdev_post_surface(vdev, 0, ext->surface, ext->width, ext->height,
                               ext->src_x, ext->src_y, ext->src_w, ext->src_h, ext->stretch) != 0) {
             return 0; // 失败由 fanplayer 回退软件下载路径
@@ -1089,7 +1099,7 @@ static void* av_demux_thread_proc(void *param)
 {
     PLAYER   *player = (PLAYER*)param;
     AVPacket *packet = NULL;
-    player->pktqueue = pktqueue_create(0);
+    pktqueue_reset(player->pktqueue);
 
     if (!player->adecode_thread) pthread_create(&player->adecode_thread, NULL, audio_decode_thread_proc, player);
     if (!player->vdecode_thread) pthread_create(&player->vdecode_thread, NULL, video_decode_thread_proc, player);
@@ -1138,8 +1148,7 @@ static void* av_demux_thread_proc(void *param)
     if (player->vdecode_thread) { pthread_join(player->vdecode_thread, NULL); player->vdecode_thread = (pthread_t)NULL; } // wait video decoding thread exit
     player_prepare_or_free(player, 0);
 
-    recorder_free   (player->recorder); player->recorder = NULL;
-    pktqueue_destroy(player->pktqueue); player->pktqueue = NULL;
+    recorder_free(player->recorder); player->recorder = NULL;
     return NULL;
 }
 
@@ -1153,6 +1162,7 @@ static void player_state(void *ctx, int state)
         avudpsrc_abort(player->avudpsrc);
         ffrdpsrc_abort(player->ffrdpsrc);
         player_update_status(player, 0xFFFFFFFF, PS_CLOSE);
+        pktqueue_abort(player->pktqueue); // 唤醒阻塞在入队等待的 demux 线程
         if (player->avdemux_thread) { pthread_join(player->avdemux_thread, NULL); player->avdemux_thread = (pthread_t)NULL; } // wait avdemux thread exit
         player_update_status(player, 0xFFFFFFFF, 0);
         if (state == 0) break;
@@ -1231,6 +1241,7 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     render_set(player->ffrender, PLAYER_KEY_SPEED_TYPE , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_SPEED_TYPE , strval, sizeof(strval)) ? strval : "0"));
     render_set(player->ffrender, PLAYER_KEY_VOLUME     , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_VOLUME     , strval, sizeof(strval)) ? strval : "0"));
     player->datarate = datarate_create();
+    player->pktqueue = pktqueue_create(0);
 
     pthread_mutex_init(&player->player_lock, NULL); // init player lock
     pthread_mutex_init(&player->status_lock, NULL); // init status lock
@@ -1245,10 +1256,11 @@ void player_exit(void *ctx)
     player_state(player, 0);
     pthread_mutex_destroy(&player->player_lock);
     pthread_mutex_destroy(&player->status_lock);
+    pktqueue_destroy(player->pktqueue);
     vfilter_free(player);
     datarate_destroy(player->datarate);
     render_exit(player->ffrender);
-    free(player->keyframes); player->keyframes = NULL; player->keyframe_cnt = 0;
+    free(player->keyframes);
     avformat_network_deinit(); // deinit network
     free(player);
 }

@@ -71,7 +71,18 @@ void pktqueue_reset(void *ctx)
     ppq->fhead = ppq->ftail = 0;
     ppq->ahead = ppq->atail = 0;
     ppq->vhead = ppq->vtail = 0;
-    pthread_cond_signal(&ppq->cond);
+    ppq->status &= ~TS_STOP;
+    pthread_cond_broadcast(&ppq->cond);
+    pthread_mutex_unlock(&ppq->lock);
+}
+
+void pktqueue_abort(void *ctx)
+{
+    if (!ctx) return;
+    PKTQUEUE *ppq = (PKTQUEUE*)ctx;
+    pthread_mutex_lock(&ppq->lock);
+    ppq->status |= TS_STOP;
+    pthread_cond_broadcast(&ppq->cond);
     pthread_mutex_unlock(&ppq->lock);
 }
 

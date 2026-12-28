@@ -8,9 +8,10 @@ extern "C" {
 #include "libavcodec/avcodec.h"
 
 // º¯ÊýÉùÃ÷
-void* pktqueue_create (int size); // important!! size must be power of 2
+void* pktqueue_create (int size);  // important!! size must be power of 2
 void  pktqueue_destroy(void *ctx);
 void  pktqueue_reset  (void *ctx);
+void  pktqueue_abort  (void *ctx); // wake up all waiters (close), clear flag via pktqueue_reset
 
 AVPacket* pktqueue_request_packet(void *ctx); // request a packet
 void      pktqueue_release_packet(void *ctx, AVPacket *pkt); // release a packet
