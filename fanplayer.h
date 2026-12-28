@@ -22,6 +22,15 @@ typedef struct {
     void *data;
 } SURFACE;
 
+// PLAYER_VDEV_POST_SURFACE buf: 外部解码表面直接提交渲染（零拷贝，DXVA2 等）
+typedef struct {
+    void *surface;           // external surface handle (Windows/DXVA2: IDirect3DSurface9*)
+    int   width, height;     // video display width/height (source pixel coordinates origin 0,0)
+    int   src_x, src_y;      // source crop rect in video pixels (zoom)
+    int   src_w, src_h;
+    int   stretch;           // 0 - aspect fit (letterbox), 1 - stretch to fill
+} EXTERNAL_SURFACE;
+
 enum {
     PLAYER_ADEV_SAMPRATE,
     PLAYER_ADEV_CHANNELS,
@@ -32,6 +41,10 @@ enum {
 
     PLAYER_AVIO_READ,
     PLAYER_AVIO_SEEK,
+
+    PLAYER_VDEV_GET_D3D_DEVMGR, // Windows: buf = void**, write IDirect3DDeviceManager9* on success, return 1
+                                // (used by dxva2 zero-copy: share rendering device with hw decoder)
+    PLAYER_VDEV_POST_SURFACE,   // buf = EXTERNAL_SURFACE*, render external surface directly, return non-zero on success
 
     PLAYER_OPEN_SUCCESS = 0x10000,
     PLAYER_OPEN_FAILED,

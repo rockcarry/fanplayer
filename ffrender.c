@@ -277,13 +277,8 @@ static void render_setup_srcrect(AVFrame *video, int x, int y, int w, int h, uin
     }
 }
 
-void render_video(void *ctx, AVFrame *video, int npkt)
+static void render_calc_src_rect(RENDER *render, AVFrame *video, int *pcx, int *pcy, int *pcw, int *pch)
 {
-    RENDER *render = (RENDER*)ctx;
-    if (!render) return;
-    int drop = render->avts_sync_mode >= PLAYER_AVSYNC_MODE_LIVE_SYNC0 && render->video_buf_npkt < npkt;
-    if (drop) goto handle_avts_sync;
-
     int vw = video->width, vh = video->height;
     int cx = 0, cy = 0, cw = vw, ch = vh;
     if ((render->flags & FLAG_SRCRECT) && vw > 0 && vh > 0) {
@@ -301,6 +296,62 @@ void render_video(void *ctx, AVFrame *video, int npkt)
         }
         if (w >= 16 && h >= 16 && (w != vw || h != vh)) { cx = x; cy = y; cw = w; ch = h; }
     }
+    *pcx = cx; *pcy = cy; *pcw = cw; *pch = ch;
+}
+
+static void render_video_sync(RENDER *render, AVFrame *video, int drop)
+{
+    int64_t tick_cur   = av_gettime_relative() / 1000;
+    int64_t tick_avdiff= (render->apts && render->vpts != video->pts) ? render->apts - video->pts : 0;
+    render->tick_start =  render->tick_start ? render->tick_start : tick_cur;
+    if (render->vpts && video->pts > render->vpts) {
+        render->vdelta = video->pts - render->vpts;
+        render->frate_num += 1000;
+        render->frate_den += video->pts - render->vpts;
+    }
+    render->vpts       = video->pts > 0 ? video->pts : 0;
+    render->frame_count= render->frame_count + !drop;
+    int64_t tick_next  = render->tick_start + (render->frame_count * DEF_PLAY_SPEED * 1000 * render->frate_den) / (render->new_speed_value * render->frate_num);
+    int64_t tick_sleep = tick_next - tick_cur;
+
+    if (render->avts_sync_mode == PLAYER_AVSYNC_MODE_LIVE_SYNC0) render->tick_adjust = 0;
+    else if (tick_avdiff > 50 ) render->tick_adjust -= 2;
+    else if (tick_avdiff > 20 ) render->tick_adjust -= 1;
+    else if (tick_avdiff <-50 ) render->tick_adjust += 2;
+    else if (tick_avdiff <-20 ) render->tick_adjust += 1;
+    tick_sleep += render->tick_adjust;
+    if (!drop && tick_sleep > 0) av_usleep(tick_sleep * 1000);
+}
+
+// 渲染一帧视频。hw=1 时优先走硬解零拷贝路径：把外部解码表面（DXVA2 的 IDirect3DSurface9*）
+// 交给应用/渲染端直接呈现，成功（或 drop）返回 1；不支持或提交失败返回 0，由调用方回退下载路径。
+// hw=0 走软件 sws 路径，有效帧返回 1，无效帧返回 0。
+int render_video(void *ctx, AVFrame *video, int npkt, int hw)
+{
+    RENDER *render = (RENDER*)ctx;
+    if (!render || !video) return 0;
+    if (video->width <= 0 || video->height <= 0 || (!video->data[0] && !video->data[3])) return 0;
+    int drop = render->avts_sync_mode >= PLAYER_AVSYNC_MODE_LIVE_SYNC0 && render->video_buf_npkt < npkt;
+
+    if (hw) {
+        if (!drop) {
+            EXTERNAL_SURFACE ext = {0};
+            render_calc_src_rect(render, video, &ext.src_x, &ext.src_y, &ext.src_w, &ext.src_h);
+            ext.surface = video->data[3];
+            ext.width   = video->width;
+            ext.height  = video->height;
+            ext.stretch = !!(render->flags & FLAG_STRETCH);
+            if (!ext.surface) return 0;
+            if (!render->callback(render->cbctx, PLAYER_VDEV_POST_SURFACE, &ext, sizeof(ext))) return 0;
+        }
+        render_video_sync(render, video, drop);
+        return 1;
+    }
+
+    if (drop) goto handle_avts_sync;
+
+    int cx, cy, cw, ch;
+    render_calc_src_rect(render, video, &cx, &cy, &cw, &ch);
 
     SURFACE surface;
     render->callback(render->cbctx, PLAYER_VDEV_LOCK, &surface, sizeof(surface));
@@ -354,27 +405,8 @@ void render_video(void *ctx, AVFrame *video, int npkt)
 // 标签后面必须跟一条语句，而这里紧跟的是声明（drop 分支跳过来时这些变量必须先初始化，
 // 所以只能写在这里、不能提到函数开头）⇒ 用一个空语句占位（C23 之前都这么写）
 handle_avts_sync: ;
-    int64_t tick_cur   = av_gettime_relative() / 1000;
-    int64_t tick_avdiff= (render->apts && render->vpts != video->pts) ? render->apts - video->pts : 0;
-    render->tick_start =  render->tick_start ? render->tick_start : tick_cur;
-    if (render->vpts && video->pts > render->vpts) {
-        render->vdelta = video->pts - render->vpts;
-        render->frate_num += 1000;
-        render->frate_den += video->pts - render->vpts;
-    }
-    render->vpts       = video->pts > 0 ? video->pts : 0;
-    render->frame_count= render->frame_count + !drop;
-    int64_t tick_next  = render->tick_start + (render->frame_count * DEF_PLAY_SPEED * 1000 * render->frate_den) / (render->new_speed_value * render->frate_num);
-    int64_t tick_sleep = tick_next - tick_cur;
-
-    if (render->avts_sync_mode == PLAYER_AVSYNC_MODE_LIVE_SYNC0) render->tick_adjust = 0;
-    else if (tick_avdiff > 50 ) render->tick_adjust -= 2;
-    else if (tick_avdiff > 20 ) render->tick_adjust -= 1;
-    else if (tick_avdiff <-50 ) render->tick_adjust += 2;
-    else if (tick_avdiff <-20 ) render->tick_adjust += 1;
-    tick_sleep += render->tick_adjust;
-    if (!drop && tick_sleep > 0) av_usleep(tick_sleep * 1000);
-//  printf("tick_avdiff: %lld\n", tick_avdiff);
+    render_video_sync(render, video, drop);
+    return 1;
 }
 
 long render_set(void *ctx, char *key, void *val)
@@ -458,6 +490,7 @@ long render_get(void *ctx, char *key, void *val)
         return (render->flags & FLAG_SRCRECT) ? 1 : 0;
     }
     if (strcmp(key, "i_frame_ms") == 0) return render->vdelta > 0 ? render->vdelta : (render->frate_num ? (long)(render->frate_den * 1000 / render->frate_num) : 40);
+    if (strcmp(key, "i_snapshot_pending") == 0) return !!(render->flags & FLAG_SNAPSHOT);
     return 0;
 }
 

@@ -186,3 +186,41 @@ v2 现状：`ffrdpsrc` 的 TLV 已定义 `type=3 ctrl`（目前仅 `FFRDPAV_CTRL
 - ffmpeg 配置改动后需 `./build.sh distclean` 重新 `configure`。
 - 涉及 Windows 专有路径（avdevice dshow/gdigrab、DXVA2 零拷贝）在 Linux 端只需保证编译不回归。
 - 提交遵循仓库节奏：只提交已确认的内容，推送/合并由作者决定。
+
+## 5. 已知问题：全屏播放卡顿（渲染同步阻塞解码线程）
+
+> 状态：已定位（2026-12-27），待后续轮次修复。
+
+### 5.1 现象与结论
+
+- 现象：视频窗口铺满屏幕（全屏/最大化）播放时画面卡顿不流畅，小窗口正常。
+- 结论：**确认为架构改动后 vdev 渲染阻塞视频解码线程导致**。v1 的 vdev 有帧队列（3 个 surface 的 ring buffer）+ 独立渲染线程，解码线程只负责 `sws_scale` 写入并投递，画面呈现与 `Present` 在渲染线程异步完成；v2 改为在视频解码线程内同步完成“取 surface → sws_scale → 解锁 → `vdev_render`（上传纹理 + Draw + Present）”，没有任何队列或双缓冲。全屏时每帧像素量放大到屏幕分辨率，单帧渲染耗时直接叠加在解码线程的关键路径上，超过帧间隔即卡顿。
+
+### 5.2 代码依据
+
+v2 链路（全同步、无队列）：
+
+1. `fanplayer.c` `video_decode_thread_proc` → `video_render_frame(player, out, npkt)` → `ffrender.c` `render_video()`（同步调用，未投递队列）。
+2. `ffrender.c:306` 回调 `PLAYER_VDEV_LOCK` → `testplayer.c:395` `vdev_lock(app->vdev, 0)`：`vdev-win32.c:496` 对全局 `vdev->lock` 加锁并 `LockRect` 到 system-memory surface；随后解码线程在持锁状态下执行 `sws_scale` 输出到该 ARGB32 surface（`ffrender.c:350`）。
+3. `ffrender.c:352` 回调 `PLAYER_VDEV_UNLOCK` → `testplayer.c:408` `vdev_unlock` 后**在解码线程里直接调用 `vdev_render`**（`vdev-win32.c:545`）：再次加锁，对**全部** surface 执行 `copy_surface_to_texture`（`IDirect3DDevice9_UpdateSurface` 上传整幅 surface 到 default-pool texture），再 `Clear` + `DrawPrimitive` + 同步 `IDirect3DDevice9_Present`（`vdev-win32.c:589`）。
+4. `render_video` 返回后解码线程才继续下一帧；`tick_cur` 在渲染之后才采样做 avsync 节拍，渲染耗时本身还会扰动节拍。
+
+全屏为什么明显放大代价：
+
+- `testplayer.c` `update_surface_layout()` 用 `sw/sh = vw*20/max, vh*20/max`（>1 且 <=20，走 `vdev_reinit_surfaces` 的等比例适配分支）把 surface 0 的像素尺寸适配到父 surface 即窗口尺寸；全屏时 surface 0 ≈ 屏幕分辨率（如 1920×1080 ARGB32 = 8 MB），而小窗口只有约 1 MB 级。
+- 每帧成本 = CPU `sws_scale`（YUV→整屏 RGB32）+ LockRect/UnlockRect 写 8 MB + `UpdateSurface` 8 MB 上传 + `Present`（D3D9 窗口模式经 DWM 合成器通常会被节流到一次刷新，最长约 16ms）。
+- testplayer 没有显式 `fullscreen` 初始化参数，靠 `resize` 窗口最大化/拖满屏幕触发 `WM_SIZE`（`vdev-win32.c:351` 更新 `window_width/height` 并置 `FLAG_REINITSURF` 重建 surface）。
+
+加重因素：
+
+- **UI 线程每 100ms 也调用 `vdev_render`**（`testplayer.c:453-464` 主循环：`vdev_lock(1)` 画进度条 → `vdev_unlock(1)` → `vdev_render`）。`vdev_render` 无条件对所有 surface（包括全屏 surface 0）做 `UpdateSurface` 并 `Present`，与视频线程抢同一把 `vdev->lock`；视频线程准备渲染时可能被 UI 线程的同步 `Present` 堵住，同时把已显示的同一帧重复上传、重复呈现。
+- `vdev` 只有一把全局 mutex，不区分 surface：视频线程 `vdev_lock(0)` 全程持锁做 `sws_scale`，UI 线程画进度条、`WM_SIZE` 重建 surface 都要等这把锁；`vdev_render` 的 `Present` 也在锁内。
+- 对比 v1：`src/vdev-d3d.c` 有 `DEF_VDEV_BUF_NUM 3` 的 ring buffer（`vdev_d3d_lock/unlock` 只 `LockRect` 填充缓冲并投递 pts，队列满才阻塞）和独立 `video_render_thread_proc`（`StretchRect` + `Present` + `vdev_avsync_and_complete`）；且 v1 用 GPU `StretchRect` 做缩放（目的格式 YUY2/UYVY 2 字节/像素，v2 是 CPU sws 到 RGB32 4 字节/像素），全屏放大成本落在 GPU 而非解码线程。
+
+### 5.3 建议修复方向（本次仅记录，未实施）
+
+1. **恢复“渲染队列 + 独立渲染线程”**：`ffrender` 或应用层引入带时间戳的帧队列（2~3 个缓冲 surface 轮转），视频解码线程只做 sws 写入并入队，不阻塞在纹理上传/Present；`vdev_render`、avsync 节拍（参考 v1 `vdev_avsync_and_complete`）、`Present` 放到独立渲染线程。队列满时再阻塞（或按 LIVE_SYNC 丢帧），把解码/渲染解耦。
+2. **降低全屏单帧渲染成本**：vdev 支持 YUYV/NV12 等 2B/px surface 并用 GPU 缩放/StretchRect 呈现（配合第二轮 DXVA2 零拷贝更佳），避免每帧 CPU 全屏 RGB32 转换 + 整幅上传。
+3. **消除 UI 线程的无条件全帧重绘**：`testplayer` 主循环仅在进度条需要更新时标记脏 surface；`vdev_render` 支持脏标记/只上传变化的 surface，或进度条/overlay 并入渲染线程同一帧呈现，避免每 100ms 重复上传整幅视频帧并与视频线程争锁、重复 Present。
+4. **降低锁粒度**：`vdev_lock` 的 surface 写锁与 `vdev_render` 呈现锁分离（或每 surface 独立锁），`sws_scale` 期间不要长期持有全局锁，`Present` 不在持锁状态执行。
+5. 修复后用 Windows 真机复测：小窗 vs 全屏下的解码线程单帧耗时（`vdev_lock`+`sws_scale`+`vdev_unlock`+`vdev_render` 分段计时、`Present` 耗时、解码线程帧间隔与丢帧数）。

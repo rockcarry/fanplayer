@@ -18,6 +18,9 @@
 #include "libavutil/avstring.h"
 #include "libavutil/time.h"
 #include "libavutil/hwcontext.h"
+#ifdef WIN32
+#include "libavutil/hwcontext_dxva2.h"
+#endif
 #include "libavutil/opt.h"
 #include "libavcodec/avcodec.h"
 #include "libavformat/avformat.h"
@@ -125,6 +128,7 @@ typedef struct {
     int          hwdec_fmt;
     AVBufferRef *hwdec_devctx;
     void        *hwdec_get_format_sw;
+    int          hwdec_zerocopy; // 1: dxva2 shared d3d device + app POST_SURFACE zero-copy render enabled
 
     char  rec[PATH_MAX]; // record file
     char  url[PATH_MAX]; // open url
@@ -243,6 +247,29 @@ static enum AVPixelFormat get_format_hw(AVCodecContext *ctx, const enum AVPixelF
     return AV_PIX_FMT_NONE;
 }
 
+#ifdef WIN32
+// 与应用/渲染端（libhw vdev）共用同一个 D3D9 设备：从应用取回 vdev 在其 D3D9 设备上创建的
+// IDirect3DDeviceManager9，填进 AVHWDeviceContext 的 AVDXVA2DeviceContext。
+// 这样 DXVA2 解码输出表面与渲染设备同设备，可直接 StretchRect 零拷贝呈现；失败则回落默认路径。
+static int hwdec_create_dxva2_shared(PLAYER *player)
+{
+    void *devmgr = NULL;
+    if (!player->callback(player->cbctx, PLAYER_VDEV_GET_D3D_DEVMGR, &devmgr, sizeof(devmgr)) || !devmgr) return -1;
+    AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DXVA2);
+    if (!ref) return -1;
+    AVHWDeviceContext   *devctx = (AVHWDeviceContext*)ref->data;
+    AVDXVA2DeviceContext *hwctx = (AVDXVA2DeviceContext*)devctx->hwctx;
+    hwctx->devmgr = (IDirect3DDeviceManager9*)devmgr;
+    if (av_hwdevice_ctx_init(ref) < 0) {
+        av_buffer_unref(&ref);
+        return -1;
+    }
+    player->hwdec_devctx   = ref;
+    player->hwdec_zerocopy = 1; // 应用已提供共享设备管理器；POST_SURFACE 失败时每帧自动回退软件渲染
+    return 0;
+}
+#endif
+
 static int init_stream(PLAYER *player, enum AVMediaType type, int sel) {
     int idx = -1, cur = -1, ret, i;
     for (i = 0; i < player->avformat_context->nb_streams; i++) {
@@ -273,7 +300,11 @@ static int init_stream(PLAYER *player, enum AVMediaType type, int sel) {
             player->hwdec_get_format_sw        = player->vcodec_context->get_format;
             player->vcodec_context->opaque     = player;
             player->vcodec_context->get_format = get_format_hw;
-            ret = av_hwdevice_ctx_create(&player->hwdec_devctx, player->hwdec_type, NULL, NULL, 0);
+            ret = -1;
+#ifdef WIN32
+            if (player->hwdec_type == AV_HWDEVICE_TYPE_DXVA2) ret = hwdec_create_dxva2_shared(player);
+#endif
+            if (ret < 0) ret = av_hwdevice_ctx_create(&player->hwdec_devctx, player->hwdec_type, NULL, NULL, 0);
             if (ret >= 0) player->vcodec_context->hw_device_ctx = av_buffer_ref(player->hwdec_devctx);
         }
 
@@ -410,9 +441,8 @@ static AVFrame* vfilter_convert(PLAYER *player, AVFrame *frame)
     return player->vfilter_cvt;
 }
 
-static void video_render_frame(PLAYER *player, AVFrame *frame, int npkt)
+static void video_wait_pause(PLAYER *player)
 {
-    if (!(player->status & PS_V_SEEK)) render_video(player->ffrender, frame, npkt);
     while ((player->status & PS_R_PAUSE) && !(player->status & (PS_CLOSE|PS_V_PAUSE|PS_V_SEEK))) {
         if (player->status & PS_R_STEP) {
             player_update_status(player, PS_R_STEP, 0);
@@ -420,6 +450,12 @@ static void video_render_frame(PLAYER *player, AVFrame *frame, int npkt)
         }
         av_usleep(20 * 1000);
     }
+}
+
+static void video_render_frame(PLAYER *player, AVFrame *frame, int npkt)
+{
+    if (!(player->status & PS_V_SEEK)) render_video(player->ffrender, frame, npkt, 0);
+    video_wait_pause(player);
 }
 
 static void player_send_message(PLAYER *player, int msg, void *buf, int len) {
@@ -610,7 +646,7 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     if (player->hwdec_devctx    ) av_buffer_unref     (&player->hwdec_devctx    );
     if (player->avudpsrc        ) avudpsrc_close  ((AVUDPSRC**)&player->avudpsrc);
     if (player->ffrdpsrc        ) ffrdpsrc_close  ((FFRDPSRC**)&player->ffrdpsrc);
-    player->keyframe_cnt = 0;
+    player->hwdec_zerocopy = player->keyframe_cnt = 0;
     vfilter_free(player);
     if (!prepare) return 0;
 
@@ -879,7 +915,7 @@ static void* video_decode_thread_proc(void *param)
         }
 
         // dequeue video packet
-        if (!(packet = pktqueue_video_dequeue(player->pktqueue, &npkt))) { check_play_completed(player, 1); render_video(player->ffrender, &frame[idx], npkt); continue; }
+        if (!(packet = pktqueue_video_dequeue(player->pktqueue, &npkt))) { check_play_completed(player, 1); render_video(player->ffrender, &frame[idx], npkt, 0); continue; }
 
         // decode video packet
         // 注：标签后必须跟语句，而这里紧跟声明（硬件解码失败 goto 回来要重新初始化）⇒ 用空语句占位
@@ -888,6 +924,7 @@ decode: ;
         if (ret == -1 && player->vcodec_context->hw_device_ctx) { // if hardware decode failed fallback to software decode
             player->vcodec_context->get_format    = player->hwdec_get_format_sw;
             player->vcodec_context->hw_device_ctx = NULL;
+            player->hwdec_zerocopy = 0;
             goto decode;
         }
         while (ret >= 0 && !(player->status & (PS_V_PAUSE|PS_CLOSE))) {
@@ -899,12 +936,6 @@ decode: ;
                 }
                 prev_pts = frame[idx].pts;
                 if ((player->status & PS_V_SEEK) && player->seek_dest - frame[idx].pts <= player->seek_diff) player_update_status(player, PS_V_SEEK, 0);
-                else if (frame[idx].format == player->hwdec_fmt) {
-                    if (av_hwframe_transfer_data(&(frame[(idx + 1) % 2]), &(frame[idx]), 0) >= 0) {
-                        frame[(idx + 1) % 2].pts = frame[idx].pts;
-                        idx = (idx + 1) % 2;
-                    }
-                }
                 // video size changed
                 if (frame[idx].width > 0 && (player->video_vwidth != frame[idx].width || player->video_vheight != frame[idx].height)) {
                     player->video_vwidth  = player->video_owidth  = frame[idx].width;
@@ -912,7 +943,30 @@ decode: ;
                     player_send_message(player, PLAYER_VIDEO_RESIZED, NULL, 0);
                 }
                 AVFrame *out = &frame[idx];
-                if (player->video_deinterlace && !(player->status & PS_V_SEEK)) {
+                if (frame[idx].format == player->hwdec_fmt) {
+                    // 硬解零拷贝：解码表面直接交给应用/渲染端呈现（去交错/待抓拍/seek 期间不走零拷贝，
+                    // 传回内存走软件 sws 路径；提交失败也在这里逐帧回退）
+                    int zc_try = player->hwdec_zerocopy && !player->video_deinterlace
+                              && !(player->status & PS_V_SEEK)
+                              && !render_get(player->ffrender, "i_snapshot_pending", NULL);
+                    if (zc_try && render_video(player->ffrender, &frame[idx], npkt, 1)) {
+                        video_wait_pause(player);
+                        av_frame_unref(&frame[idx]); // 解码表面已在 POST_SURFACE 中拷入渲染端，及时归还表面池
+                        out = NULL; // already rendered via external surface
+                    } else {
+                        av_frame_unref(&frame[(idx + 1) % 2]); // transfer 要求目标帧为空（avcodec_receive_frame 会自动 unref）
+                        if (av_hwframe_transfer_data(&(frame[(idx + 1) % 2]), &frame[idx], 0) >= 0) {
+                            frame[(idx + 1) % 2].pts = frame[idx].pts;
+                            av_frame_unref(&frame[idx]);
+                            idx = (idx + 1) % 2;
+                            out = &frame[idx];
+                        } else {
+                            av_frame_unref(&frame[idx]);
+                            out = NULL; // download failed, drop frame
+                        }
+                    }
+                }
+                if (out && player->video_deinterlace && !(player->status & PS_V_SEEK)) {
                     AVFrame *fin = out;
                     if (!vfilter_pixfmt_supported(fin->format)) {
                         AVFrame *cvt = vfilter_convert(player, fin);
@@ -1320,6 +1374,7 @@ void player_dump(void *ctx, char *str, int len, int page)
     DUMP("hwdec_fmt          : %d", player->hwdec_fmt);
     DUMP("hwdec_devctx       : %p", player->hwdec_devctx);
     DUMP("hwdec_get_format_sw: %p", player->hwdec_get_format_sw);
+    DUMP("hwdec_zerocopy     : %d", player->hwdec_zerocopy);
 
     // strings
     DUMP("rec: %s", player->rec);
