@@ -132,6 +132,7 @@ typedef struct {
     AVBufferRef *hwdec_devctx;
     void        *hwdec_get_format_sw;
     int          hwdec_zerocopy; // 1: dxva2 shared d3d device + app POST_SURFACE zero-copy render enabled
+    int          hwdec_active;   // 1: get_format_hw actually selected hwdec_fmt for current stream
 
     char  rec[PATH_MAX]; // record file
     char  url[PATH_MAX]; // open url
@@ -244,10 +245,17 @@ static enum AVPixelFormat get_format_hw(AVCodecContext *ctx, const enum AVPixelF
 {
     PLAYER *player = ctx->opaque;
     const enum AVPixelFormat *p;
-    for (p = pix_fmts; *p != -1; p++) {
-        if (*p == player->hwdec_fmt) return *p;
+    for (p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+        if (*p == player->hwdec_fmt) { player->hwdec_active = 1; return *p; }
     }
-    return AV_PIX_FMT_NONE;
+    // 当前解码器不支持该硬解格式（如非 H.264/HEVC、或 DXVA2 不支持的 profile/PixFmt）：
+    // 回退到原软件 get_format，而不是返回 AV_PIX_FMT_NONE 让 avcodec_open2 直接失败。
+    player->hwdec_active = 0;
+    if (player->hwdec_get_format_sw) {
+        typedef enum AVPixelFormat (*PFN_GET_FORMAT)(AVCodecContext*, const enum AVPixelFormat*);
+        return ((PFN_GET_FORMAT)player->hwdec_get_format_sw)(ctx, pix_fmts);
+    }
+    return pix_fmts[0];
 }
 
 #ifdef WIN32
@@ -324,12 +332,15 @@ static int init_stream(PLAYER *player, enum AVMediaType type, int sel) {
             av_log(NULL, AV_LOG_WARNING, "failed to find or open decoder for audio !\n");
         }
         break;
-    case AVMEDIA_TYPE_VIDEO:
+    case AVMEDIA_TYPE_VIDEO: {
+        AVCodecParameters *par = player->avformat_context->streams[idx]->codecpar;
         player->vcodec_context   = avcodec_alloc_context3(decoder);
         player->vstream_timebase = player->avformat_context->streams[idx]->time_base;
-        avcodec_parameters_to_context(player->vcodec_context, player->avformat_context->streams[idx]->codecpar);
+        if (player->vcodec_context) avcodec_parameters_to_context(player->vcodec_context, par);
+        player->hwdec_active = 0;
 
-        if (player->hwdec_fmt != -1) { // for hwdec
+        int hw_try = player->hwdec_fmt != AV_PIX_FMT_NONE && player->hwdec_type != AV_HWDEVICE_TYPE_NONE;
+        if (hw_try) { // for hwdec
             player->hwdec_get_format_sw        = player->vcodec_context->get_format;
             player->vcodec_context->opaque     = player;
             player->vcodec_context->get_format = get_format_hw;
@@ -338,15 +349,45 @@ static int init_stream(PLAYER *player, enum AVMediaType type, int sel) {
             if (player->hwdec_type == AV_HWDEVICE_TYPE_DXVA2) ret = hwdec_create_dxva2_shared(player);
 #endif
             if (ret < 0) ret = av_hwdevice_ctx_create(&player->hwdec_devctx, player->hwdec_type, NULL, NULL, 0);
-            if (ret >= 0) player->vcodec_context->hw_device_ctx = av_buffer_ref(player->hwdec_devctx);
+            if (ret >= 0) {
+                player->vcodec_context->hw_device_ctx = av_buffer_ref(player->hwdec_devctx);
+            } else {
+                // 硬件设备上下文创建失败：按软件解码打开
+                av_log(NULL, AV_LOG_WARNING, "failed to create hwdec device (%s), fallback to software !\n", player->hwdec_str);
+                if (player->hwdec_devctx) av_buffer_unref(&player->hwdec_devctx);
+                player->vcodec_context->get_format = player->hwdec_get_format_sw;
+                player->vcodec_context->opaque     = NULL;
+                player->hwdec_active   = 0;
+                player->hwdec_zerocopy = 0;
+            }
         }
 
-        if (decoder && avcodec_open2(player->vcodec_context, decoder, NULL) == 0) {
+        if (decoder && player->vcodec_context && avcodec_open2(player->vcodec_context, decoder, NULL) == 0) {
             player->vstream_index = idx;
+        } else if (hw_try && player->vcodec_context && player->vcodec_context->hw_device_ctx) {
+            // 硬解打开失败（解码器不支持该硬解格式 / 初始化失败）：重建上下文重试软件解码
+            av_log(NULL, AV_LOG_WARNING, "hwdec open failed, fallback to software decoder !\n");
+            avcodec_free_context(&player->vcodec_context);
+            if (player->hwdec_devctx) av_buffer_unref(&player->hwdec_devctx);
+            player->hwdec_active        = 0;
+            player->hwdec_zerocopy      = 0;
+            player->hwdec_get_format_sw = NULL;
+            player->vcodec_context      = avcodec_alloc_context3(decoder);
+            if (player->vcodec_context) {
+                avcodec_parameters_to_context(player->vcodec_context, par);
+                if (decoder && avcodec_open2(player->vcodec_context, decoder, NULL) == 0) {
+                    player->vstream_index = idx;
+                } else {
+                    av_log(NULL, AV_LOG_WARNING, "failed to find or open decoder for video !\n");
+                }
+            } else {
+                av_log(NULL, AV_LOG_WARNING, "failed to find or open decoder for video !\n");
+            }
         } else {
             av_log(NULL, AV_LOG_WARNING, "failed to find or open decoder for video !\n");
         }
         break;
+    }
     default:
         return -1;
     }
@@ -680,6 +721,7 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     if (player->avudpsrc        ) avudpsrc_close  ((AVUDPSRC**)&player->avudpsrc);
     if (player->ffrdpsrc        ) ffrdpsrc_close  ((FFRDPSRC**)&player->ffrdpsrc);
     player->hwdec_zerocopy = player->keyframe_cnt = 0;
+    player->hwdec_active = 0;
     vfilter_free(player);
     if (!prepare) return 0;
 
@@ -956,8 +998,10 @@ decode: ;
         int ret = avcodec_send_packet(player->vcodec_context, packet);
         if (ret == -1 && player->vcodec_context->hw_device_ctx) { // if hardware decode failed fallback to software decode
             player->vcodec_context->get_format    = player->hwdec_get_format_sw;
+            av_buffer_unref(&player->vcodec_context->hw_device_ctx);
             player->vcodec_context->hw_device_ctx = NULL;
             player->hwdec_zerocopy = 0;
+            player->hwdec_active   = 0;
             goto decode;
         }
         while (ret >= 0 && !(player->status & (PS_V_PAUSE|PS_CLOSE))) {
@@ -1148,6 +1192,17 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     player->use_avio         = atoi(parse_params(params, "i_use_avio"         , strval, sizeof(strval)) ? strval : "0");
     player->video_deinterlace= atoi(parse_params(params, "i_video_deinterlace", strval, sizeof(strval)) ? strval : "0");
     parse_params(params, "s_hwdec_name", player->hwdec_str, sizeof(player->hwdec_str));
+#ifdef WIN32
+    // Windows 默认尝试 DXVA2 硬解；不支持时 init_stream 自动回退软件解码。
+    // 显式传 s_hwdec_name:none 可关闭；其它平台仍需显式指定才启用。
+    if (player->hwdec_str[0] == '\0') {
+        strncpy(player->hwdec_str, "dxva2", sizeof(player->hwdec_str) - 1);
+    }
+#endif
+    if (strcmp(player->hwdec_str, "none") == 0 || strcmp(player->hwdec_str, "off") == 0 ||
+        strcmp(player->hwdec_str, "no"  ) == 0 || strcmp(player->hwdec_str, "0"  ) == 0) {
+        player->hwdec_str[0] = '\0';
+    }
     parse_params(params, "s_url"       , player->url      , sizeof(player->url      ));
     // p2p 设备凭证：--init_params=ffp2p_dtoken:xxx（也接受 avudp 那边的 s_dtoken:）
     if (!parse_params(params, "ffp2p_dtoken", player->p2p_dtoken, sizeof(player->p2p_dtoken))) {
@@ -1268,6 +1323,12 @@ long player_get(void *ctx, char *key, void *val)
     case (intptr_t)PLAYER_KEY_MEDIA_DURATION:
         return (player->avformat_context ? (player->avformat_context->duration * 1000 / AV_TIME_BASE) : 1);
     case (intptr_t)PLAYER_KEY_MEDIA_POSITION:
+        // seek 进行中（含拖动进度条、单步后退）：直接返回目标位置，
+        // 否则旧帧的 apts/vpts 会在新位置渲染出来之前把进度条拉回旧位置（回跳）。
+        if (player->status & (PS_F_SEEK|PS_A_SEEK|PS_V_SEEK)) {
+            position = player->seek_dest;
+            return (position > player->start_time ? position - player->start_time : position);
+        }
         // 暂停/单步时用当前视频帧 pts：render 的 MEDIA_POSITION 取 max(apts,vpts)，
         // 而暂停期间音频不再渲染、apts 停在暂停前领先的位置，单步前后退时进度会纹丝不动
         position = (player->status & PS_R_PAUSE) ? (int64_t)(intptr_t)render_get(player->ffrender, "i_video_pts", NULL) : 0;
@@ -1285,7 +1346,8 @@ long player_get(void *ctx, char *key, void *val)
     }
     if (strcmp(key, PLAYER_KEY_VIDEO_FPS) == 0) return player->video_frame_rate;
     if (strcmp(key, PLAYER_KEY_HWDEC) == 0) {
-        int hw = player->vcodec_context && player->vcodec_context->hw_device_ctx && player->hwdec_str[0];
+        int hw = player->vcodec_context && player->vcodec_context->hw_device_ctx
+              && player->hwdec_str[0] && player->hwdec_active;
         return hw ? (long)player->hwdec_str : 0;
     }
     if (strcmp(key, PLAYER_KEY_URL    ) == 0) return (long)player->url;

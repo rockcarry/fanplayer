@@ -448,6 +448,7 @@ long render_set(void *ctx, char *key, void *val)
         n = n > 10  ? n : 10;
         if ((intptr_t)val != -1) render->new_speed_value = n;
         render->vpts = render->frame_count = render->tick_start = render->tick_adjust = 0;
+        if (strcmp(key, "i_reset") == 0) render->apts = 0;
         if (strcmp(key, "i_reset") == 0 && render->sonic_stream) {
             sonicDestroyStream((sonicStream)render->sonic_stream);
             render->sonic_stream = NULL;

@@ -13,6 +13,18 @@ pkgconfig_DATA = fanplayer.pc
 bin_PROGRAMS      = fanplayer
 fanplayer_SOURCES = testplayer.c
 fanplayer_LDADD   = $(top_builddir)/libfanplayer.la
+EXTRA_DIST        = res/player.ico fanplayer.rc
+
+if WIN32
+# 程序图标资源（libhw vdev-win32.c 里按资源 ID 1 加载）；windres 生成 coff 目标文件后链入 exe
+# 注意不要叫 fanplayer.o：libtool 编译 libfanplayer 的 fanplayer.c 时也会产出同名对象
+fanplayer_LDADD  += fanplayer_icon.o
+WINDRES = $(CROSS_COMPILE)windres
+fanplayer_icon.o: fanplayer.rc res/player.ico
+	$(WINDRES) -O coff -i $< -o $@
+CLEANFILES = fanplayer_icon.o
+endif
+
 if DISABLE_SHARED
 # 注意：Linux 上不能加 --static —— 它等价 gcc -static，要求**所有**依赖都有 .a。
 # Ubuntu 不提供 libpulse.a / libX11.a，而 libhw.pc 的 Libs 里就带 -lpulse-simple -lpulse，

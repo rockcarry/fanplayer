@@ -40,10 +40,31 @@ static int open_file_dialog(void *hwnd, char *name, int len)
     ofn.lpstrFileTitle  = NULL;
     ofn.lpstrInitialDir = NULL;
     ofn.lpstrTitle      = L"Open File";
-    ofn.Flags           = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_LONGNAMES | OFN_PATHMUSTEXIST;
+    // 允许直接输入网络流地址（rtsp://... 等）：OFN_FILEMUSTEXIST/OFN_PATHMUSTEXIST 会把 URL 当本地路径校验并报错，
+    // 改用 OFN_NOVALIDATE 跳过路径校验；本地文件是否存在交给播放器打开时报错。
+    ofn.Flags           = OFN_HIDEREADONLY | OFN_LONGNAMES | OFN_NOVALIDATE;
     ofn.lpstrDefExt     = NULL;
     if (!GetOpenFileNameW(&ofn)) return -1;
+    if (!file[0]) return -1;
     WideCharToMultiByte(CP_UTF8, 0, file, -1, name, len, NULL, NULL);
+    // 输入 URL（rtsp://...）时公共对话框会把相对写法拼上当前目录前缀
+    // （如 "C:\\Users\\xxx\\Documents\\rtsp://host/path"），把 scheme 之前的路径前缀剥掉。
+    {
+        char *p = strstr(name, "://");
+        if (p) {
+            char *s = p;
+            while (s > name) {
+                char c = s[-1];
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '+' || c == '-' || c == '.') s--;
+                else break;
+            }
+            if (s < p && ((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z')) &&
+                (s == name || s[-1] == '\\' || s[-1] == '/')) {
+                memmove(name, s, strlen(s) + 1);
+            }
+        }
+    }
     return 0;
 }
 
@@ -131,6 +152,7 @@ enum {
     BTN_FULLSCREEN,
     BTN_CLOSE,
     BTN_MINIMIZE,
+    BTN_MAXIMIZE,
     BTN_PROGRESS,
 };
 
@@ -149,6 +171,7 @@ typedef struct {
     int vol_db_x, vol_db_w;
     int close_x, close_y, close_w, close_h;
     int min_x, min_y, min_w, min_h;
+    int max_x, max_y, max_w, max_h;
     HITRECT hits[16];
     int nhits;
 } UILAYOUT;
@@ -569,6 +592,33 @@ static void icon_minimize(BMP *b, int x, int y, int sz, uint32_t c)
     fill_rect(b, ox, y + (sz - th) / 2, w, th, c);
 }
 
+static void icon_rect_outline(BMP *b, int x, int y, int w, int h, int th, uint32_t c)
+{
+    if (w <= 0 || h <= 0) return;
+    if (th > w) th = w;
+    if (th > h) th = h;
+    fill_rect(b, x, y, w, th, c);
+    fill_rect(b, x, y + h - th, w, th, c);
+    fill_rect(b, x, y, th, h, c);
+    fill_rect(b, x + w - th, y, th, h, c);
+}
+
+static void icon_maximize(BMP *b, int x, int y, int sz, uint32_t c)
+{
+    int th = sz / 8; if (th < 2) th = 2;
+    int m = sz / 5;
+    icon_rect_outline(b, x + m, y + m, sz - 2 * m, sz - 2 * m, th, c);
+}
+
+// 还原图标：两个重叠的方框
+static void icon_restore(BMP *b, int x, int y, int sz, uint32_t c)
+{
+    int th = sz / 8; if (th < 2) th = 2;
+    int w = sz * 3 / 5; if (w < th * 2 + 1) w = th * 2 + 1;
+    icon_rect_outline(b, x + sz - w, y, w, w, th, c);
+    icon_rect_outline(b, x, y + sz - w, w, w, th, c);
+}
+
 static void icon_fullscreen(BMP *b, int x, int y, int sz, uint32_t c, int exit_fs)
 {
     int th = sz / 8; if (th < 2) th = 2;
@@ -736,6 +786,10 @@ static int layout_build(MYAPP *app, UILAYOUT *L, int compact)
     L->min_h = L->close_h;
     L->min_x = L->close_x - scl(s, 4) - L->min_w;
     L->min_y = L->close_y;
+    L->max_w = L->close_w;
+    L->max_h = L->close_h;
+    L->max_x = L->min_x - scl(s, 4) - L->max_w;
+    L->max_y = L->close_y;
     #undef ADD_HIT
     return 1;
 }
@@ -777,6 +831,10 @@ static void layout_build_progress(MYAPP *app, UILAYOUT *L)
     L->min_h = L->close_h;
     L->min_x = L->close_x - scl(s, 4) - L->min_w;
     L->min_y = L->close_y;
+    L->max_w = L->close_w;
+    L->max_h = L->close_h;
+    L->max_x = L->min_x - scl(s, 4) - L->max_w;
+    L->max_y = L->close_y;
 }
 
 static void layout_update(MYAPP *app)
@@ -815,6 +873,24 @@ static int ui_hit_top_minimize(MYAPP *app, int x, int y)
     UILAYOUT *L = &app->L;
     return x >= L->min_x && x < L->min_x + L->min_w &&
            y >= L->min_y && y < L->min_y + L->min_h;
+}
+
+static int ui_hit_top_maximize(MYAPP *app, int x, int y)
+{
+    UILAYOUT *L = &app->L;
+    return x >= L->max_x && x < L->max_x + L->max_w &&
+           y >= L->max_y && y < L->max_y + L->max_h;
+}
+
+static int window_is_maximized(MYAPP *app)
+{
+#ifdef WIN32
+    HWND hwnd = (HWND)(intptr_t)vdev_get(app->vdev, VDEV_KEY_HWND, NULL);
+    return hwnd && IsZoomed(hwnd) ? 1 : 0;
+#else
+    (void)app;
+    return 0;
+#endif
 }
 
 static char* gen_file_name(char *name, int len, char *ext)
@@ -1312,13 +1388,26 @@ static void draw_top(MYAPP *app)
         snprintf(info, sizeof(info), "--");
     }
     int info_w = text_w(info, s);
-    int right_limit = app->L.min_x - scl(s, 10);
+    int right_limit = app->L.max_x - scl(s, 10);
     int ix = right_limit - info_w;
     if (ix < x_after) ix = x_after;
     draw_text_limit(bmp, ix, ty, s, COL_TEXT, info, -1);
     int fn_w = ix - scl(s, 12) - x_after;
     if (fn_w > 0 && app->base_name[0])
         draw_text_limit(bmp, x_after, ty, s, COL_TEXT_DIM, app->base_name, fn_w);
+
+    // maximize/restore button (top right, left of minimize)
+    {
+        HITRECT xh;
+        xh.id = BTN_MAXIMIZE; xh.x = app->L.max_x; xh.y = app->L.max_y;
+        xh.w = app->L.max_w; xh.h = app->L.max_h;
+        draw_btn_bg(bmp, &xh, app->hover_id == BTN_MAXIMIZE, 1, s);
+        int sz = scl(s, 14);
+        int x0 = xh.x + (xh.w - sz) / 2;
+        int y0 = xh.y + (xh.h - sz) / 2;
+        if (window_is_maximized(app)) icon_restore(bmp, x0, y0, sz, COL_TEXT);
+        else                          icon_maximize(bmp, x0, y0, sz, COL_TEXT);
+    }
 
     // minimize button (top right, left of close)
     {
@@ -1741,6 +1830,13 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
                     HWND hwnd = (HWND)(intptr_t)vdev_get(app->vdev, VDEV_KEY_HWND, NULL);
                     if (hwnd) ShowWindow(hwnd, SW_MINIMIZE);
 #endif
+                } else if (ui_hit_top_maximize(app, mx, my)) {
+                    app->swallow_up = 0;
+#ifdef WIN32
+                    HWND hwnd = (HWND)(intptr_t)vdev_get(app->vdev, VDEV_KEY_HWND, NULL);
+                    if (hwnd) ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+#endif
+                    app->dirty_top = 1;
                 } else {
 #ifdef WIN32
                     // frameless window: drag by pressing and moving on the top bar
@@ -1952,6 +2048,7 @@ int main(int argc, char *argv[])
     int last_datarate_ms = ui_now_ms() - 2000;
     int last_progress_ms = 0;
     int last_state = -1;
+    long last_hw = -1;
     while ((int)vdev_get(myapp.vdev, VDEV_KEY_STATE, NULL) != VDEV_CALLBACK_VDEV_CLOSED) {
         int now = ui_now_ms();
         refresh_window_metrics(&myapp);
@@ -1998,6 +2095,11 @@ int main(int argc, char *argv[])
             myapp.dirty_top = 1;
             myapp.dirty_bottom = 1;
         }
+        {
+            // 硬解状态在首帧解码时才会确定（SW -> HW:DXVA2），变化时刷新顶栏信息
+            long hw = player_get(myapp.player, PLAYER_KEY_HWDEC, NULL);
+            if (hw != last_hw) { last_hw = hw; myapp.dirty_top = 1; }
+        }
         if (myapp.bars_shown == 1 && st == 1 && !myapp.play_completed && now - last_progress_ms >= 100) {
             last_progress_ms = now;
             myapp.dirty_bottom = 1;
@@ -2032,6 +2134,7 @@ int main(int argc, char *argv[])
                 } else if (my < myapp.L.top_h) {
                     if (ui_hit_top_close(&myapp, mx, my)) hv = BTN_CLOSE;
                     else if (ui_hit_top_minimize(&myapp, mx, my)) hv = BTN_MINIMIZE;
+                    else if (ui_hit_top_maximize(&myapp, mx, my)) hv = BTN_MAXIMIZE;
                     myapp.last_active_ms = now;
                 }
                 if (hv != myapp.hover_id) {
