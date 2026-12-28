@@ -64,6 +64,20 @@ AC_MSG_NOTICE("using libavformat version $LIBAVFORMAT_VERSION")
 CFLAGS="$CFLAGS `$PKG_CONFIG libavformat --cflags`"
 LDFLAGS="$LDFLAGS `$PKG_CONFIG libavformat --libs`"
 
+# avdevice：dshow / gdigrab 输入设备（Windows）；静态库私有依赖多（strmiids 等），要 --static 展开
+PKG_CHECK_MODULES(LIBAVDEVICE, [libavdevice >= 61.0.100])
+LIBAVDEVICE_VERSION=`$PKG_CONFIG libavdevice --modversion`
+AC_MSG_NOTICE("using libavdevice version $LIBAVDEVICE_VERSION")
+CFLAGS="$CFLAGS `$PKG_CONFIG libavdevice --cflags`"
+LDFLAGS="$LDFLAGS `$PKG_CONFIG --libs --static libavdevice`"
+
+# avfilter：反交错 yadif（buffer -> yadif -> buffersink）
+PKG_CHECK_MODULES(LIBAVFILTER, [libavfilter >= 10.0.100])
+LIBAVFILTER_VERSION=`$PKG_CONFIG libavfilter --modversion`
+AC_MSG_NOTICE("using libavfilter version $LIBAVFILTER_VERSION")
+CFLAGS="$CFLAGS `$PKG_CONFIG libavfilter --cflags`"
+LDFLAGS="$LDFLAGS `$PKG_CONFIG --libs --static libavfilter`"
+
 # avudp 拉流源（avudp://）+ FLV muxer（libffhttpd 的 flvmuxer）
 PKG_CHECK_MODULES(LIBAVUDP, [libavudp >= 1.0.0])
 LIBAVUDP_VERSION=`$PKG_CONFIG libavudp --modversion`

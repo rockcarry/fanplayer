@@ -1,4 +1,5 @@
 ﻿#include <stdlib.h>
+#include <string.h>
 #include <pthread.h>
 
 #ifdef WIN32
@@ -10,15 +11,36 @@
 #include "ffrender.h"
 #include "avudpsrc.h"
 #include "ffrdpsrc.h"
+#include "datarate.h"
 #include "fanplayer.h"
 
 #include "libavutil/avutil.h"
+#include "libavutil/avstring.h"
 #include "libavutil/time.h"
 #include "libavutil/hwcontext.h"
+#include "libavutil/opt.h"
 #include "libavcodec/avcodec.h"
 #include "libavformat/avformat.h"
+#include "libavdevice/avdevice.h"
+#include "libavfilter/avfilter.h"
+#include "libavfilter/buffersrc.h"
+#include "libavfilter/buffersink.h"
+#include "libswscale/swscale.h"
 
 #define ALIGN(a, b) (((a) + (b) - 1) & ~((b) - 1))
+
+// 视频关键帧索引：mpegts 等没有索引表的容器，av_seek_frame(-1) 只会做二进制搜索落到任意包，
+// 如果落在非关键帧上，H.264 解码器要等到下一个关键帧才出帧（单 GOP 文件甚至永远等不到），
+// 表现为 seek/单步后退没反应、PS_V_SEEK 一直清不掉。所以由 demux 线程顺带记录视频关键帧，
+// seek 时先按目标时间找到它之前最近的关键帧，再以该关键帧的流时间戳发起 seek。
+// 注意：有 B 帧时关键帧的 dts 比 pts 早若干帧，按 dts 判断"是否在目标之前"会把当前 GOP 的关键帧
+// 误认成在目标之前（后退到关键帧前几帧时就会 seek 到当前关键帧、原地不动），所以记录用 pts，
+// 真正发起 seek 用 dts。
+#define KEYFRAME_MAX 4096
+typedef struct {
+    int64_t dts; // 视频流 time_base 下的解码时间戳（seek 用）
+    int64_t ms;  // 该关键帧的显示时间 pts（ms，与 seek_dest / frame.pts 同一时间轴，用于比较）
+} VIDEO_KEYFRAME;
 
 typedef struct {
     // format
@@ -52,10 +74,13 @@ typedef struct {
     #define PS_CLOSE      (1 << 7)  // close flag
     #define PS_COMPLETED  (1 << 8)  // play completed
     #define PS_RECORD     (1 << 9)  // enable recorder
+    #define PS_R_STEP     (1 << 10) // step one frame while rendering pause
     uint32_t         status;
     int64_t          seek_pos ;
     int64_t          seek_dest;
     int              seek_diff;
+    VIDEO_KEYFRAME  *keyframes;
+    int              keyframe_cnt;
 
     pthread_mutex_t  status_lock;
     pthread_mutex_t  player_lock;
@@ -103,6 +128,23 @@ typedef struct {
 
     char  rec[PATH_MAX]; // record file
     char  url[PATH_MAX]; // open url
+
+    // video deinterlace (yadif: buffer -> yadif -> buffersink)
+    int               video_deinterlace; // w  0 - disable, 1 - enable
+    AVFilterGraph    *vfilter_graph;
+    AVFilterContext  *vfilter_src_ctx;
+    AVFilterContext  *vfilter_sink_ctx;
+    int               vfilter_w;
+    int               vfilter_h;
+    int               vfilter_fmt;
+    struct SwsContext*vfilter_sws;       // NV12 等不被 yadif 支持时转 yuv420p
+    int               vfilter_sws_w;
+    int               vfilter_sws_h;
+    int               vfilter_sws_fmt;
+    AVFrame          *vfilter_cvt;
+
+    // datarate (bytes/s)
+    void             *datarate;
 } PLAYER;
 
 static const AVRational TIMEBASE_MS = { 1, 1000 };
@@ -255,6 +297,131 @@ static int get_stream_total(PLAYER *player, enum AVMediaType type) {
     return total;
 }
 
+static int vfilter_pixfmt_supported(int fmt)
+{
+    switch (fmt) {
+    case AV_PIX_FMT_YUV420P:   case AV_PIX_FMT_YUV422P:   case AV_PIX_FMT_YUV444P:
+    case AV_PIX_FMT_YUV410P:   case AV_PIX_FMT_YUV411P:   case AV_PIX_FMT_YUV440P:
+    case AV_PIX_FMT_GRAY8:     case AV_PIX_FMT_GRAY16:
+    case AV_PIX_FMT_YUVJ420P:  case AV_PIX_FMT_YUVJ422P:  case AV_PIX_FMT_YUVJ444P: case AV_PIX_FMT_YUVJ440P:
+    case AV_PIX_FMT_YUV420P9:  case AV_PIX_FMT_YUV422P9:  case AV_PIX_FMT_YUV444P9:
+    case AV_PIX_FMT_YUV420P10: case AV_PIX_FMT_YUV422P10: case AV_PIX_FMT_YUV444P10:
+    case AV_PIX_FMT_YUV420P12: case AV_PIX_FMT_YUV422P12: case AV_PIX_FMT_YUV444P12:
+    case AV_PIX_FMT_YUV420P14: case AV_PIX_FMT_YUV422P14: case AV_PIX_FMT_YUV444P14:
+    case AV_PIX_FMT_YUV420P16: case AV_PIX_FMT_YUV422P16: case AV_PIX_FMT_YUV444P16:
+    case AV_PIX_FMT_YUVA420P:  case AV_PIX_FMT_YUVA422P:  case AV_PIX_FMT_YUVA444P:
+    case AV_PIX_FMT_GBRP:      case AV_PIX_FMT_GBRP9:     case AV_PIX_FMT_GBRP10:
+    case AV_PIX_FMT_GBRP12:    case AV_PIX_FMT_GBRP14:    case AV_PIX_FMT_GBRP16:
+    case AV_PIX_FMT_GBRAP:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void vfilter_graph_free(PLAYER *player)
+{
+    if (player->vfilter_graph) {
+        avfilter_graph_free(&player->vfilter_graph);
+        player->vfilter_src_ctx  = NULL;
+        player->vfilter_sink_ctx = NULL;
+        player->vfilter_w        = 0;
+        player->vfilter_h        = 0;
+        player->vfilter_fmt      = AV_PIX_FMT_NONE;
+    }
+}
+
+static void vfilter_free(PLAYER *player)
+{
+    vfilter_graph_free(player);
+    if (player->vfilter_sws) { sws_freeContext(player->vfilter_sws); player->vfilter_sws = NULL; }
+    player->vfilter_sws_w = player->vfilter_sws_h = 0;
+    player->vfilter_sws_fmt = AV_PIX_FMT_NONE;
+    if (player->vfilter_cvt) av_frame_free(&player->vfilter_cvt);
+}
+
+static int vfilter_graph_init(PLAYER *player, AVFrame *frame)
+{
+    const AVFilter *filter_src  = avfilter_get_by_name("buffer");
+    const AVFilter *filter_sink = avfilter_get_by_name("buffersink");
+    AVFilterInOut *inputs = NULL, *outputs = NULL;
+    char args[256];
+    int ret = AVERROR(ENOMEM);
+
+    vfilter_graph_free(player);
+    if (!filter_src || !filter_sink) return -1;
+    player->vfilter_graph = avfilter_graph_alloc();
+    if (!player->vfilter_graph) return -1;
+
+    snprintf(args, sizeof(args), "video_size=%dx%d:pix_fmt=%d:time_base=%d/%d:pixel_aspect=1/1",
+             frame->width, frame->height, frame->format, TIMEBASE_MS.num, TIMEBASE_MS.den);
+    ret = avfilter_graph_create_filter(&player->vfilter_src_ctx, filter_src, "in", args, NULL, player->vfilter_graph);
+    if (ret >= 0) ret = avfilter_graph_create_filter(&player->vfilter_sink_ctx, filter_sink, "out", NULL, NULL, player->vfilter_graph);
+    if (ret >= 0) {
+        inputs  = avfilter_inout_alloc();
+        outputs = avfilter_inout_alloc();
+        if (!inputs || !outputs) ret = AVERROR(ENOMEM);
+    }
+    if (ret >= 0) {
+        inputs->name        = av_strdup("out");
+        inputs->filter_ctx  = player->vfilter_sink_ctx;
+        inputs->pad_idx     = 0;
+        outputs->name       = av_strdup("in");
+        outputs->filter_ctx = player->vfilter_src_ctx;
+        outputs->pad_idx    = 0;
+        ret = avfilter_graph_parse_ptr(player->vfilter_graph, "yadif=0:-1:1", &inputs, &outputs, NULL);
+    }
+    avfilter_inout_free(&inputs);
+    avfilter_inout_free(&outputs);
+    if (ret >= 0) ret = avfilter_graph_config(player->vfilter_graph, NULL);
+    if (ret < 0) {
+        av_log(NULL, AV_LOG_WARNING, "vfilter graph init failed: %d !\n", ret);
+        vfilter_graph_free(player);
+        return -1;
+    }
+    player->vfilter_w   = frame->width;
+    player->vfilter_h   = frame->height;
+    player->vfilter_fmt = frame->format;
+    return 0;
+}
+
+static AVFrame* vfilter_convert(PLAYER *player, AVFrame *frame)
+{
+    if ( !player->vfilter_sws || player->vfilter_sws_w != frame->width
+      || player->vfilter_sws_h != frame->height || player->vfilter_sws_fmt != frame->format) {
+        if (player->vfilter_sws) sws_freeContext(player->vfilter_sws);
+        player->vfilter_sws = sws_getContext(frame->width, frame->height, frame->format,
+            frame->width, frame->height, AV_PIX_FMT_YUV420P, SWS_FAST_BILINEAR, NULL, NULL, NULL);
+        player->vfilter_sws_w   = frame->width;
+        player->vfilter_sws_h   = frame->height;
+        player->vfilter_sws_fmt = frame->format;
+        if (!player->vfilter_sws) return NULL;
+    }
+    if (!player->vfilter_cvt) player->vfilter_cvt = av_frame_alloc();
+    if (!player->vfilter_cvt) return NULL;
+    av_frame_unref(player->vfilter_cvt);
+    player->vfilter_cvt->format = AV_PIX_FMT_YUV420P;
+    player->vfilter_cvt->width  = frame->width;
+    player->vfilter_cvt->height = frame->height;
+    if (av_frame_get_buffer(player->vfilter_cvt, 0) < 0) return NULL;
+    sws_scale(player->vfilter_sws, (const uint8_t* const*)frame->data, frame->linesize, 0, frame->height,
+              player->vfilter_cvt->data, player->vfilter_cvt->linesize);
+    player->vfilter_cvt->pts = frame->pts;
+    return player->vfilter_cvt;
+}
+
+static void video_render_frame(PLAYER *player, AVFrame *frame, int npkt)
+{
+    if (!(player->status & PS_V_SEEK)) render_video(player->ffrender, frame, npkt);
+    while ((player->status & PS_R_PAUSE) && !(player->status & (PS_CLOSE|PS_V_PAUSE|PS_V_SEEK))) {
+        if (player->status & PS_R_STEP) {
+            player_update_status(player, PS_R_STEP, 0);
+            break;
+        }
+        av_usleep(20 * 1000);
+    }
+}
+
 static void player_send_message(PLAYER *player, int msg, void *buf, int len) {
     uint32_t status;
     pthread_mutex_lock(&player->status_lock);
@@ -263,30 +430,213 @@ static void player_send_message(PLAYER *player, int msg, void *buf, int len) {
     if (!(status & PS_CLOSE)) player->callback(player->cbctx, msg, buf, len);
 }
 
+static int dshow_dev_supports(AVDeviceInfo *dev, enum AVMediaType type)
+{
+    int i;
+    if (!dev || !dev->media_types) return 0;
+    for (i = 0; i < dev->nb_media_types; i++) {
+        if (dev->media_types[i] == type) return 1;
+    }
+    return 0;
+}
+
+// 解析 dshow 单个设备参数：auto = 第一个设备，纯数字 = 该媒体类型的设备序号（从 0 开始），否则按原设备名交给 ffmpeg
+static int dshow_resolve_spec(enum AVMediaType type, const char *spec, char *out, int outlen)
+{
+    const char *type_name = type == AVMEDIA_TYPE_VIDEO ? "video" : "audio";
+    const AVInputFormat *iformat;
+    AVDeviceInfoList *devlist = NULL;
+    char *end = NULL;
+    long val;
+    int idx = -1, i, n = 0, ret = -1;
+
+    if (!spec || !spec[0]) return -1;
+    if (av_strcasecmp(spec, "auto") == 0) {
+        idx = 0;
+    } else {
+        val = strtol(spec, &end, 10);
+        if (end && end != spec && *end == '\0' && val >= 0 && val <= 1000) idx = (int)val;
+    }
+    if (idx < 0) {
+        av_strlcpy(out, spec, outlen);
+        return 0;
+    }
+
+    iformat = av_find_input_format("dshow");
+    if (!iformat || avdevice_list_input_sources(iformat, NULL, NULL, &devlist) < 0 || !devlist) {
+        av_log(NULL, AV_LOG_ERROR, "failed to list dshow devices !\n");
+        return -1;
+    }
+    // 先按已知媒体类型匹配；再兜底匹配媒体类型未知的设备（例如无权打开时 BindToObject 失败导致 media_types 为空）
+    for (i = 0; i < 2 && ret < 0; i++) {
+        int j;
+        for (j = 0; j < devlist->nb_devices; j++) {
+            AVDeviceInfo *dev = devlist->devices[j];
+            int known;
+            if (!dev) continue;
+            known = dev->nb_media_types > 0 && dev->media_types != NULL;
+            if (i == 0 && (!known || !dshow_dev_supports(dev, type))) continue;
+            if (i == 1 && known) continue;
+            if (!dev->device_name && !dev->device_description) continue;
+            if (n++ == idx) {
+                const char *name = (dev->device_name && dev->device_name[0]) ? dev->device_name : dev->device_description;
+                av_strlcpy(out, name, outlen);
+                av_log(NULL, AV_LOG_INFO, "dshow %s #%d: %s\n", type_name, idx,
+                       (dev->device_description && dev->device_description[0]) ? dev->device_description : name);
+                ret = 0;
+                break;
+            }
+        }
+    }
+    if (ret < 0) {
+        av_log(NULL, AV_LOG_ERROR, "dshow %s device #%d not found, available %s devices:\n", type_name, idx, type_name);
+        n = 0;
+        for (i = 0; i < devlist->nb_devices; i++) {
+            AVDeviceInfo *dev = devlist->devices[i];
+            int known;
+            if (!dev) continue;
+            known = dev->nb_media_types > 0 && dev->media_types != NULL;
+            if (known && !dshow_dev_supports(dev, type)) continue;
+            av_log(NULL, AV_LOG_ERROR, "  %s #%d: \"%s\"%s\n", type_name, n++,
+                   dev->device_description ? dev->device_description : "",
+                   known ? "" : " (media type unknown)");
+        }
+        if (n == 0) av_log(NULL, AV_LOG_ERROR, "  (none)\n");
+    }
+    avdevice_free_list_devices(&devlist);
+    return ret;
+}
+
+// 把 dshow:// 后面的人性化写法解析成 ffmpeg dshow 设备串 video=<name>[:audio=<name>]：
+//   "" / auto / 0 / <设备名>        -> video=<auto 或序号对应设备名 或原设备名>
+//   video=auto / video=0 / audio=0  -> 分别解析
+//   video=auto:audio=0 等组合
+static int dshow_resolve_url(const char *spec, char *out, int outlen)
+{
+    char buf[PATH_MAX];
+    char resolved[PATH_MAX];
+    int has_key = spec ? (strchr(spec, '=') != NULL) : 0;
+
+    out[0] = '\0';
+    if (!spec || !spec[0] || !has_key) {
+        if (dshow_resolve_spec(AVMEDIA_TYPE_VIDEO, (!spec || !spec[0]) ? "auto" : spec, resolved, sizeof(resolved)) < 0) return -1;
+        av_strlcpy(out, "video=", outlen);
+        av_strlcat(out, resolved, outlen);
+        return 0;
+    }
+    if (strlen(spec) >= sizeof(buf)) return -1;
+    strcpy(buf, spec);
+    char *p = buf;
+    while (p && *p) {
+        char *sep = strchr(p, ':');
+        char *eq;
+        if (sep) { *sep = '\0'; } else { sep = NULL; }
+        eq = strchr(p, '=');
+        if (!eq) goto malformed;
+        *eq = '\0';
+        if (strcmp(p, "video") == 0 || strcmp(p, "audio") == 0) {
+            enum AVMediaType type = strcmp(p, "video") == 0 ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO;
+            if (dshow_resolve_spec(type, eq + 1, resolved, sizeof(resolved)) < 0) return -1;
+            if (out[0]) av_strlcat(out, ":", outlen);
+            av_strlcatf(out, outlen, "%s=%s", p, resolved);
+        } else {
+            goto malformed;
+        }
+        p = sep ? sep + 1 : NULL;
+    }
+    return 0;
+malformed:
+    av_log(NULL, AV_LOG_ERROR, "malformed dshow url: dshow://%s (examples: dshow://auto, dshow://0, dshow://video=0:audio=0)\n", spec);
+    return -1;
+}
+
+static void keyframe_index_add(PLAYER *player, int64_t dts, int64_t pts, AVRational timebase)
+{
+    if (dts == AV_NOPTS_VALUE) return;
+    if (pts == AV_NOPTS_VALUE) pts = dts;
+    int64_t ms = av_rescale_q(pts, timebase, (AVRational){1, 1000});
+    if (!player->keyframes) {
+        player->keyframes = (VIDEO_KEYFRAME*)malloc(KEYFRAME_MAX * sizeof(VIDEO_KEYFRAME));
+        if (!player->keyframes) return;
+    }
+    // 按 dts 升序存放并去重（seek 后会重读旧关键帧；时间戳回绕的直播流也会插入到正确位置）
+    int i, cnt = player->keyframe_cnt, ins = cnt;
+    for (i = 0; i < cnt; i++) {
+        if (player->keyframes[i].dts == dts) return;
+        if (player->keyframes[i].dts > dts) { ins = i; break; }
+    }
+    if (cnt >= KEYFRAME_MAX) {
+        if (ins <= 0) return;
+        memmove(&player->keyframes[0], &player->keyframes[1], (cnt - 1) * sizeof(VIDEO_KEYFRAME));
+        cnt--; ins--;
+    }
+    if (ins < cnt) memmove(&player->keyframes[ins + 1], &player->keyframes[ins], (cnt - ins) * sizeof(VIDEO_KEYFRAME));
+    player->keyframes[ins].dts = dts;
+    player->keyframes[ins].ms  = ms;
+    player->keyframe_cnt = cnt + 1;
+}
+
+// 返回目标时间之前（含）最近的关键帧下标；目标早于所有记录时返回最早的关键帧；无记录返回 -1
+static int keyframe_index_find(PLAYER *player, int64_t target_ms)
+{
+    int i, idx = -1;
+    for (i = 0; i < player->keyframe_cnt; i++) {
+        if (player->keyframes[i].ms <= target_ms &&
+            (idx < 0 || player->keyframes[i].ms > player->keyframes[idx].ms)) idx = i;
+    }
+    if (idx < 0 && player->keyframe_cnt > 0) idx = 0;
+    return idx;
+}
+
 static int player_prepare_or_free(PLAYER *player, int prepare)
 {
     AVIOContext  *avioctx   = player->avformat_context ? player->avformat_context->pb : NULL;
+    int           custom_io = player->avformat_context ? (player->avformat_context->flags & AVFMT_FLAG_CUSTOM_IO) : 0;
     AVDictionary *opts      = NULL;
     int           use_avio  = player->use_avio;
     int           use_avudp = 0;
     int           use_ffrdp = 0;
     int           ret       = -1;
-    char vsize[64], frate[64];
+    const char   *url       = player->url;
+    const AVInputFormat *iformat = NULL;
+    char vsize[64], frate[64], dshow_url[PATH_MAX];
 
     if (player->acodec_context  ) avcodec_free_context(&player->acodec_context  );
     if (player->vcodec_context  ) avcodec_free_context(&player->vcodec_context  );
     if (player->avformat_context) avformat_close_input(&player->avformat_context);
-    if (avioctx                 ) av_freep            (&avioctx->buffer         );
-    if (avioctx                 ) avio_context_free   (&avioctx                 );
+    // avformat_close_input 会释放非自定义的 pb；只有我们自己用 avio_alloc_context 建的才需要手动释放
+    if (custom_io && avioctx    ) av_freep            (&avioctx->buffer         );
+    if (custom_io && avioctx    ) avio_context_free   (&avioctx                 );
     if (player->hwdec_devctx    ) av_buffer_unref     (&player->hwdec_devctx    );
     if (player->avudpsrc        ) avudpsrc_close  ((AVUDPSRC**)&player->avudpsrc);
     if (player->ffrdpsrc        ) ffrdpsrc_close  ((FFRDPSRC**)&player->ffrdpsrc);
+    player->keyframe_cnt = 0;
+    vfilter_free(player);
     if (!prepare) return 0;
 
+    // dshow:// / gdigrab:// 输入设备（仅 Windows 提供；Linux 上 av_find_input_format 返回 NULL）
+    if (strncmp(url, "dshow://", 8) == 0) {
+        iformat = av_find_input_format("dshow");
+        url += 8;
+        if (iformat) {
+            if (dshow_resolve_url(url, dshow_url, sizeof(dshow_url)) < 0) goto done;
+            url = dshow_url;
+            av_log(NULL, AV_LOG_DEBUG, "dshow input url: %s\n", url);
+        }
+    } else if (strncmp(url, "gdigrab://", 10) == 0) {
+        iformat = av_find_input_format("gdigrab");
+        url += 10;
+    }
+    if (!iformat && (strncmp(player->url, "dshow://", 8) == 0 || strncmp(player->url, "gdigrab://", 10) == 0)) {
+        av_log(NULL, AV_LOG_ERROR, "failed to find avdevice input format for url: %s !\n", player->url);
+        goto done;
+    }
+
     // open input file
-    if (  strstr(player->url, "rtsp://" ) == player->url
-       || strstr(player->url, "rtmp://" ) == player->url
-       || strstr(player->url, "dshow://") == player->url) {
+    if (  strstr(player->url, "rtsp://"   ) == player->url
+       || strstr(player->url, "rtmp://"   ) == player->url
+       || strstr(player->url, "dshow://"  ) == player->url
+       || strstr(player->url, "gdigrab://") == player->url) {
         if (player->rtsp_transport) {
             av_dict_set(&opts, "rtsp_transport", player->rtsp_transport == 1 ? "udp" : "tcp", 0);
         }
@@ -350,7 +700,7 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
             player->avformat_context->pb->opaque = player->ffrdpsrc ? player->ffrdpsrc
                                                  : player->avudpsrc ? player->avudpsrc : player;
         }
-        if (avformat_open_input(&player->avformat_context, player->url, NULL, &opts) != 0) { // if failed, no need call avformat_free_context
+        if (avformat_open_input(&player->avformat_context, url, iformat, &opts) != 0) { // if failed, no need call avformat_free_context
             av_usleep(100 * 1000);
             if (player->auto_reconnect > 0 && !(player->status & PS_CLOSE)) {
                 av_log(NULL, AV_LOG_INFO, "retry to open url: %s ...\n", player->url);
@@ -401,6 +751,7 @@ static int player_prepare_or_free(PLAYER *player, int prepare)
     player->audio_sample_rate  = player->acodec_context ? player->acodec_context->sample_rate : 0;
     player->audio_stream_total = get_stream_total(player, AVMEDIA_TYPE_AUDIO);
     player->video_codecid      = player->avformat_context->video_codec_id;
+    datarate_reset(player->datarate);
     ret = 0; // prepare ok
 
 done:;
@@ -433,16 +784,30 @@ static int handle_fseek_or_reconnect(PLAYER *player)
         ret = player_prepare_or_free(player, 1);
         if (ret == 0) player_send_message(player, PLAYER_STREAM_CONNECTED , NULL, 0);
     } else { // do seek
-        av_seek_frame(player->avformat_context, -1, player->seek_pos, AVSEEK_FLAG_BACKWARD);
+        int kfi = keyframe_index_find(player, player->seek_dest);
+        if (kfi >= 0) {
+            av_seek_frame(player->avformat_context, player->vstream_index, player->keyframes[kfi].dts, AVSEEK_FLAG_BACKWARD);
+        } else {
+            av_seek_frame(player->avformat_context, -1, player->seek_pos, AVSEEK_FLAG_BACKWARD);
+        }
         if (player->astream_index != -1) avcodec_flush_buffers(player->acodec_context);
         if (player->vstream_index != -1) avcodec_flush_buffers(player->vcodec_context);
     }
 
     pktqueue_reset(player->pktqueue);                   // reset pktqueue
+    vfilter_free(player);                               // reset deinterlace filter
+    datarate_reset(player->datarate);                   // reset datarate
     render_set(player->ffrender, "i_reset", (void*)-1); // reset render
 
     // make audio & video decoding thread resume
-    if (ret == 0) player_update_status(player, PS_F_SEEK|PS_RECONNECT|PAUSE_REQ|PAUSE_ACK, (player->status & PS_F_SEEK) ? (PS_A_SEEK|PS_V_SEEK) : 0);
+    if (ret == 0) {
+        int seek_flags = 0;
+        if (player->status & PS_F_SEEK) {
+            if (player->astream_index != -1) seek_flags |= PS_A_SEEK;
+            if (player->vstream_index != -1) seek_flags |= PS_V_SEEK;
+        }
+        player_update_status(player, PS_F_SEEK|PS_RECONNECT|PAUSE_REQ|PAUSE_ACK, seek_flags);
+    }
     return ret;
 }
 
@@ -485,7 +850,8 @@ static void* audio_decode_thread_proc(void *param)
             if ((ret = avcodec_receive_frame(player->acodec_context, &frame)) == 0) {
                 frame.pts = av_rescale_q(frame.best_effort_timestamp, player->astream_timebase, TIMEBASE_MS);
                 if ( (player->status & PS_A_SEEK) && player->seek_dest - frame.pts < player->seek_diff) player_update_status(player, PS_A_SEEK, 0);
-                if (!(player->status & PS_A_SEEK)) render_audio(player->ffrender, &frame, npkt);
+                // 暂停（含单步后退的 seek）期间不渲染音频，避免 seek 完成时冒出一小段杂音
+                if (!(player->status & (PS_A_SEEK|PS_R_PAUSE))) render_audio(player->ffrender, &frame, npkt);
                 while ((player->status & PS_R_PAUSE) && !(player->status & (PS_CLOSE|PS_A_PAUSE|PS_A_SEEK))) av_usleep(20 * 1000);
             }
         }
@@ -502,7 +868,9 @@ static void* video_decode_thread_proc(void *param)
     PLAYER   *player  = (PLAYER*)param;
     AVPacket *packet  = NULL;
     AVFrame   frame[2]= {};
+    AVFrame   filt    = {};
     int       npkt, idx = 0;
+    int64_t   prev_pts  = -1;
     while (!(player->status & PS_CLOSE)) {
         // handle video decode pause
         if (player->status & PS_V_PAUSE) {
@@ -525,6 +893,11 @@ decode: ;
         while (ret >= 0 && !(player->status & (PS_V_PAUSE|PS_CLOSE))) {
             if ((ret = avcodec_receive_frame(player->vcodec_context, &frame[idx])) == 0) {
                 frame[idx].pts = av_rescale_q(frame[idx].best_effort_timestamp, player->vstream_timebase, TIMEBASE_MS);
+                // 记录相邻两帧的真实 pts 间隔：seek/单步跳过不渲染的帧时也要更新，供单步后退定位真正的上一帧
+                if (prev_pts >= 0 && frame[idx].pts > prev_pts) {
+                    render_set(player->ffrender, "i_frame_delta", (void*)(intptr_t)(frame[idx].pts - prev_pts));
+                }
+                prev_pts = frame[idx].pts;
                 if ((player->status & PS_V_SEEK) && player->seek_dest - frame[idx].pts <= player->seek_diff) player_update_status(player, PS_V_SEEK, 0);
                 else if (frame[idx].format == player->hwdec_fmt) {
                     if (av_hwframe_transfer_data(&(frame[(idx + 1) % 2]), &(frame[idx]), 0) >= 0) {
@@ -532,9 +905,42 @@ decode: ;
                         idx = (idx + 1) % 2;
                     }
                 }
-                do {
-                    if (!(player->status & PS_V_SEEK)) render_video(player->ffrender, &frame[idx], npkt);
-                } while ((player->status & PS_R_PAUSE) && !(player->status & (PS_CLOSE|PS_V_PAUSE|PS_V_SEEK)));
+                // video size changed
+                if (frame[idx].width > 0 && (player->video_vwidth != frame[idx].width || player->video_vheight != frame[idx].height)) {
+                    player->video_vwidth  = player->video_owidth  = frame[idx].width;
+                    player->video_vheight = player->video_oheight = frame[idx].height;
+                    player_send_message(player, PLAYER_VIDEO_RESIZED, NULL, 0);
+                }
+                AVFrame *out = &frame[idx];
+                if (player->video_deinterlace && !(player->status & PS_V_SEEK)) {
+                    AVFrame *fin = out;
+                    if (!vfilter_pixfmt_supported(fin->format)) {
+                        AVFrame *cvt = vfilter_convert(player, fin);
+                        if (cvt) fin = cvt;
+                    }
+                    out = fin;
+                    if (vfilter_pixfmt_supported(fin->format)) {
+                        if (!player->vfilter_graph || player->vfilter_w != fin->width || player->vfilter_h != fin->height || player->vfilter_fmt != fin->format) {
+                            vfilter_graph_init(player, fin);
+                        }
+                        if (player->vfilter_graph) {
+                            AVFrame *inref = av_frame_clone(fin);
+                            if (inref && av_buffersrc_add_frame(player->vfilter_src_ctx, inref) >= 0) {
+                                while (av_buffersink_get_frame(player->vfilter_sink_ctx, &filt) >= 0) {
+                                    if (filt.pts != AV_NOPTS_VALUE) {
+                                        filt.pts = av_rescale_q(filt.pts, av_buffersink_get_time_base(player->vfilter_sink_ctx), TIMEBASE_MS);
+                                    }
+                                    video_render_frame(player, &filt, npkt);
+                                    av_frame_unref(&filt);
+                                }
+                            }
+                            if (inref) av_frame_free(&inref);
+                            out = NULL; // 输出已由滤镜给出
+                        }
+                    }
+                    // 滤镜不可用/建图失败时 out 保持 fin，走下面统一渲染
+                }
+                if (out) video_render_frame(player, out, npkt);
             }
             idx = (idx + 1) % 2;
         }
@@ -544,6 +950,7 @@ decode: ;
     }
     av_frame_unref(&(frame[0]));
     av_frame_unref(&(frame[1]));
+    av_frame_unref(&filt);
     return NULL;
 }
 
@@ -578,9 +985,21 @@ static void* av_demux_thread_proc(void *param)
         } else {
             player->read_timelast = av_gettime_relative();
             recorder_packet(player->recorder, packet);
-            if      (packet->stream_index == player->astream_index) pktqueue_audio_enqueue (player->pktqueue, packet); // audio
-            else if (packet->stream_index == player->vstream_index) pktqueue_video_enqueue (player->pktqueue, packet); // video
-            else                                                    pktqueue_release_packet(player->pktqueue, packet); // other
+            if (packet->stream_index == player->vstream_index && (packet->flags & AV_PKT_FLAG_KEY)) {
+                keyframe_index_add(player,
+                    packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts,
+                    packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts,
+                    player->vstream_timebase);
+            }
+            if      (packet->stream_index == player->astream_index) {
+                datarate_audio_packet(player->datarate, packet);
+                pktqueue_audio_enqueue (player->pktqueue, packet);  // audio
+            }
+            else if (packet->stream_index == player->vstream_index) {
+                datarate_video_packet(player->datarate, packet);
+                pktqueue_video_enqueue (player->pktqueue, packet);  // video
+            }
+            else pktqueue_release_packet(player->pktqueue, packet); // other
         }
     }
 
@@ -629,17 +1048,18 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     player->cbctx    = cbctx;
     player->hwdec_fmt= AV_PIX_FMT_NONE;
 
-    player->video_vwidth     = atoi(parse_params(params, "i_video_vwidth"    , strval, sizeof(strval)) ? strval : "0");
-    player->video_vheight    = atoi(parse_params(params, "i_video_vheight"   , strval, sizeof(strval)) ? strval : "0");
-    player->video_frame_rate = atoi(parse_params(params, "i_video_frame_rate", strval, sizeof(strval)) ? strval : "0");
-    player->video_stream_cur = atoi(parse_params(params, "i_video_stream_cur", strval, sizeof(strval)) ? strval : "0");
-    player->video_codecid    = atoi(parse_params(params, "i_video_codecid"   , strval, sizeof(strval)) ? strval : "0");
-    player->audio_stream_cur = atoi(parse_params(params, "i_audio_stream_cur", strval, sizeof(strval)) ? strval : "0");
-    player->init_timeout     = atoi(parse_params(params, "i_init_timeout"    , strval, sizeof(strval)) ? strval : "0");
-    player->open_autoplay    = atoi(parse_params(params, "i_open_autoplay"   , strval, sizeof(strval)) ? strval : "0");
-    player->auto_reconnect   = atoi(parse_params(params, "i_auto_reconnect"  , strval, sizeof(strval)) ? strval : "0");
-    player->rtsp_transport   = atoi(parse_params(params, "i_rtsp_transport"  , strval, sizeof(strval)) ? strval : "0");
-    player->use_avio         = atoi(parse_params(params, "i_use_avio"        , strval, sizeof(strval)) ? strval : "0");
+    player->video_vwidth     = atoi(parse_params(params, "i_video_vwidth"     , strval, sizeof(strval)) ? strval : "0");
+    player->video_vheight    = atoi(parse_params(params, "i_video_vheight"    , strval, sizeof(strval)) ? strval : "0");
+    player->video_frame_rate = atoi(parse_params(params, "i_video_frame_rate" , strval, sizeof(strval)) ? strval : "0");
+    player->video_stream_cur = atoi(parse_params(params, "i_video_stream_cur" , strval, sizeof(strval)) ? strval : "0");
+    player->video_codecid    = atoi(parse_params(params, "i_video_codecid"    , strval, sizeof(strval)) ? strval : "0");
+    player->audio_stream_cur = atoi(parse_params(params, "i_audio_stream_cur" , strval, sizeof(strval)) ? strval : "0");
+    player->init_timeout     = atoi(parse_params(params, "i_init_timeout"     , strval, sizeof(strval)) ? strval : "0");
+    player->open_autoplay    = atoi(parse_params(params, "i_open_autoplay"    , strval, sizeof(strval)) ? strval : "0");
+    player->auto_reconnect   = atoi(parse_params(params, "i_auto_reconnect"   , strval, sizeof(strval)) ? strval : "0");
+    player->rtsp_transport   = atoi(parse_params(params, "i_rtsp_transport"   , strval, sizeof(strval)) ? strval : "0");
+    player->use_avio         = atoi(parse_params(params, "i_use_avio"         , strval, sizeof(strval)) ? strval : "0");
+    player->video_deinterlace= atoi(parse_params(params, "i_video_deinterlace", strval, sizeof(strval)) ? strval : "0");
     parse_params(params, "s_hwdec_name", player->hwdec_str, sizeof(player->hwdec_str));
     parse_params(params, "s_url"       , player->url      , sizeof(player->url      ));
     // p2p 设备凭证：--init_params=ffp2p_dtoken:xxx（也接受 avudp 那边的 s_dtoken:）
@@ -647,8 +1067,9 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
         parse_params(params, "s_dtoken", player->p2p_dtoken, sizeof(player->p2p_dtoken));
     }
 
-    // init network
+    // init network & device
     avformat_network_init();
+    avdevice_register_all();
 
     // for hwdec
     if (strlen(player->hwdec_str) > 0) {
@@ -665,6 +1086,9 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     render_set(player->ffrender, PLAYER_KEY_AVSYNC_MODE, (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_AVSYNC_MODE, strval, sizeof(strval)) ? strval : "0"));
     render_set(player->ffrender, PLAYER_KEY_AUDIO_NPKT , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_AUDIO_NPKT , strval, sizeof(strval)) ? strval : "0"));
     render_set(player->ffrender, PLAYER_KEY_VIDEO_NPKT , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_VIDEO_NPKT , strval, sizeof(strval)) ? strval : "0"));
+    render_set(player->ffrender, PLAYER_KEY_SPEED_TYPE , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_SPEED_TYPE , strval, sizeof(strval)) ? strval : "0"));
+    render_set(player->ffrender, PLAYER_KEY_VOLUME     , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_VOLUME     , strval, sizeof(strval)) ? strval : "0"));
+    player->datarate = datarate_create();
 
     pthread_mutex_init(&player->player_lock, NULL); // init player lock
     pthread_mutex_init(&player->status_lock, NULL); // init status lock
@@ -679,7 +1103,10 @@ void player_exit(void *ctx)
     player_state(player, 0);
     pthread_mutex_destroy(&player->player_lock);
     pthread_mutex_destroy(&player->status_lock);
+    vfilter_free(player);
+    datarate_destroy(player->datarate);
     render_exit(player->ffrender);
+    free(player->keyframes); player->keyframes = NULL; player->keyframe_cnt = 0;
     avformat_network_deinit(); // deinit network
     free(player);
 }
@@ -697,6 +1124,26 @@ static void player_seek(void *ctx, int64_t ms)
     player_update_status(player, PS_COMPLETED, PS_F_SEEK);
 }
 
+static void player_step_backward(PLAYER *player)
+{
+    if (!player || !player->ffrender) return;
+    if (player->status & (PS_F_SEEK|PS_A_SEEK|PS_V_SEEK)) { av_log(NULL, AV_LOG_WARNING, "step busy !\n"); return; }
+    // 必须用最后一帧视频的 pts，不能用 MEDIA_POSITION：后者取 max(apts, vpts)，
+    // 有音频时 apts 可能领先 vpts（解码/缓冲超前），会导致回退目标跑到当前帧之后
+    int64_t vpts     = (int64_t)render_get(player->ffrender, "i_video_pts", NULL);
+    int64_t frame_ms = (int64_t)render_get(player->ffrender, "i_frame_ms", NULL);
+    if (frame_ms <= 0) frame_ms = 40;
+    if (vpts <= 0) return;
+    // frame_ms 优先取上一帧到当前帧的真实 pts 间隔（VFR 也准），退回平均帧间隔
+    player->seek_dest = vpts - frame_ms;
+    player->seek_pos  = (vpts - frame_ms) * AV_TIME_BASE / 1000;
+    if (player->seek_pos < 0) player->seek_pos = 0;
+    player->seek_diff = 0;
+    player->a_completed_cnt = 0;
+    player->v_completed_cnt = 0;
+    player_update_status(player, PS_COMPLETED, PS_R_PAUSE|PS_F_SEEK);
+}
+
 long player_set(void *ctx, char *key, void *val)
 {
     if (!ctx || !key) return -1;
@@ -708,6 +1155,10 @@ long player_set(void *ctx, char *key, void *val)
         if (player->url[0] && player->open_autoplay) player_set(player, PLAYER_KEY_STATE, (void*)4);
     } else if (strcmp(key, PLAYER_KEY_STATE) == 0) {
         player_state(player, (intptr_t)val);
+    } else if (strcmp(key, PLAYER_KEY_STEP) == 0) {
+        int dir = (int)(intptr_t)val;
+        if (dir > 0) player_update_status(player, 0, PS_R_PAUSE | PS_R_STEP);
+        else if (dir < 0) player_step_backward(player);
     } else if (strcmp(key, PLAYER_KEY_RECFILE) == 0) {
         if (val) {
             strncpy(player->rec, val, sizeof(player->rec) - 1);
@@ -725,12 +1176,15 @@ long player_get(void *ctx, char *key, void *val)
 {
     if (!ctx || !key) return 0;
     PLAYER  *player = ctx;
-    uint32_t position;
+    int64_t  position;
     switch ((intptr_t)key) {
     case (intptr_t)PLAYER_KEY_MEDIA_DURATION:
         return (player->avformat_context ? (player->avformat_context->duration * 1000 / AV_TIME_BASE) : 1);
     case (intptr_t)PLAYER_KEY_MEDIA_POSITION:
-        position = (intptr_t)render_get(player->ffrender, key, NULL);
+        // 暂停/单步时用当前视频帧 pts：render 的 MEDIA_POSITION 取 max(apts,vpts)，
+        // 而暂停期间音频不再渲染、apts 停在暂停前领先的位置，单步前后退时进度会纹丝不动
+        position = (player->status & PS_R_PAUSE) ? (int64_t)(intptr_t)render_get(player->ffrender, "i_video_pts", NULL) : 0;
+        if (position <= 0) position = (int64_t)(intptr_t)render_get(player->ffrender, key, NULL);
         return (position > player->start_time ? position - player->start_time : position);
     case (intptr_t)PLAYER_KEY_VIDEO_WIDTH:
         return (player->vcodec_context ? player->video_owidth  : 0);
@@ -746,6 +1200,12 @@ long player_get(void *ctx, char *key, void *val)
     }
     if (strcmp(key, PLAYER_KEY_RECFILE  ) == 0) return (long)player->rec;
     if (strcmp(key, PLAYER_KEY_RECORDING) == 0) return (intptr_t)((player->status & PS_RECORD) ? player->rec : NULL);
+    if (strcmp(key, PLAYER_KEY_DATARATE ) == 0) {
+        int arate = 0, vrate = 0, drate = 0;
+        datarate_result(player->datarate, &arate, &vrate, &drate);
+        if (val) { int *r = (int*)val; r[0] = arate; r[1] = vrate; r[2] = drate; }
+        return drate;
+    }
     return render_get(player->ffrender, key, val);
 }
 
@@ -825,6 +1285,11 @@ void player_dump(void *ctx, char *str, int len, int page)
     DUMP("open_autoplay : %d", player->open_autoplay);
     DUMP("auto_reconnect: %d", player->auto_reconnect);
     DUMP("rtsp_transport: %d", player->rtsp_transport);
+    DUMP("deinterlace   : %d", player->video_deinterlace);
+
+    // deinterlace filter & datarate
+    DUMP("vfilter_graph : %p", player->vfilter_graph);
+    DUMP("datarate      : %p", player->datarate);
 
     // avio
     DUMP("use_avio: %d", player->use_avio);

@@ -2,10 +2,10 @@ AUTOMAKE_OPTIONS = foreign
 
 fanplayerincludedir = $(includedir)/fanplayer
 nobase_fanplayerinclude_HEADERS = fanplayer.h
-noinst_HEADERS = ffrender.h pktqueue.h recorder.h snapshot.h avudpsrc.h ffrdpsrc.h
+noinst_HEADERS = ffrender.h pktqueue.h recorder.h snapshot.h avudpsrc.h ffrdpsrc.h datarate.h
 
 lib_LTLIBRARIES = libfanplayer.la
-libfanplayer_la_SOURCES = ffrender.c pktqueue.c recorder.c snapshot.c avudpsrc.c ffrdpsrc.c fanplayer.c
+libfanplayer_la_SOURCES = ffrender.c pktqueue.c recorder.c snapshot.c avudpsrc.c ffrdpsrc.c datarate.c fanplayer.c third_party/sonic/sonic.c
 
 pkgconfigdir = $(libdir)/pkgconfig
 pkgconfig_DATA = fanplayer.pc

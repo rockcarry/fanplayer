@@ -38,6 +38,7 @@ enum {
     PLAYER_PLAY_COMPLETED,
     PLAYER_STREAM_CONNECTED,
     PLAYER_STREAM_DISCONNECT,
+    PLAYER_VIDEO_RESIZED,
 };
 typedef long (*PFN_PLAYER_CB)(void *cbctx, int msg, void *buf, int len);
 
@@ -49,22 +50,30 @@ enum {
 };
 
 // init params: if NULL return NULL.
-// "i_use_avio        : ?\n"   using avio and indicate the avio buffer size. and you must implement PLAYER_AVIO_READ & PLAYER_AVIO_SEEK callback
-// "i_video_vwidth    : ?\n"   setup video width
-// "i_video_vheight   : ?\n"   setup video height
-// "i_video_frame_rate: ?\n"   setup video frame rate, if open camera or other video devices, we can set the resolution and frame rate
-// "i_video_stream_cur: ?\n"   setup video stream number, some video contain multi-stream audio and video, we can select which to playback
-// "i_audio_stream_cur: ?\n"   setup audio stream number
-// "i_init_timeout    : ?\n"   when playing live stream, to avoid blocked when init url, we can set this, in ms unit
-// "i_open_autoplay   : ?\n"   if you want auto play after set s_url, set this to 1
-// "i_auto_reconnect  : ?\n"   if playing live stream suggest to set this to 1, to enable auto reconnect
-// "i_rtsp_transport  : ?\n"   0 - auto, 1 - udp, 2 - tcp
-// "s_hwdec_name      : ???\n" if you want to use hw decoding, please set this hwdec name, example: dxva2
-// "s_url             : ???\n" the url to play, note: url should be using utf-8 encoding
-// "ffp2p_dtoken      : ???\n" p2p 设备凭证（只对 avudponffp2p:// 有意义；也接受 s_dtoken:）
+// "i_use_avio         : ?\n"   using avio and indicate the avio buffer size. and you must implement PLAYER_AVIO_READ & PLAYER_AVIO_SEEK callback
+// "i_video_vwidth     : ?\n"   setup video width
+// "i_video_vheight    : ?\n"   setup video height
+// "i_video_frame_rate : ?\n"   setup video frame rate, if open camera or other video devices, we can set the resolution and frame rate
+// "i_video_stream_cur : ?\n"   setup video stream number, some video contain multi-stream audio and video, we can select which to playback
+// "i_audio_stream_cur : ?\n"   setup audio stream number
+// "i_init_timeout     : ?\n"   when playing live stream, to avoid blocked when init url, we can set this, in ms unit
+// "i_open_autoplay    : ?\n"   if you want auto play after set s_url, set this to 1
+// "i_auto_reconnect   : ?\n"   if playing live stream suggest to set this to 1, to enable auto reconnect
+// "i_rtsp_transport   : ?\n"   0 - auto, 1 - udp, 2 - tcp
+// "i_video_deinterlace: ?\n"   0 - disable, 1 - enable yadif deinterlace
+// "i_speed_type       : ?\n"   0 - speed by resample (pitch changes), 1 - sonic speed without pitch change
+// "i_volume           : ?\n"   software volume in dB, range [-30, +12], default 0
+// "s_hwdec_name       : ???\n" if you want to use hw decoding, please set this hwdec name, example: dxva2
+// "s_url              : ???\n" the url to play, note: url should be using utf-8 encoding
+// "ffp2p_dtoken       : ???\n" p2p 设备凭证（只对 avudponffp2p:// 有意义；也接受 s_dtoken:）
 //
 // s_url 支持的形式：
-//   rtsp://、rtmp://、dshow://、http(s)://、本地文件
+//   rtsp://、rtmp://、
+//   dshow://[auto|<设备序号>|<设备名>]（仅 Windows，按 media type 自动选设备或按 0 起始序号选设备；
+//       省略或 auto = 第一个视频设备；也可写 dshow://video=auto:audio=0、dshow://video=Integrated Camera；
+//       输入设备名可在 ffmpeg 日志中查看，序号按支持 video/audio 的设备顺序从 0 开始）、
+//   gdigrab://<gdigrab 参数>（仅 Windows，如 gdigrab://desktop 或 gdigrab://title=xxx）、
+//   http(s)://、本地文件
 //   avudp://<ip>:<port>[,mcast_if:<IP>][,key:<s>] avudp 收流，只认 mcast_if: 和 key:
 //       端口前不给 ip = 只听该端口（收广播）；224~239 按组播 join。
 //       编解码/帧率/声道来自发端 meta 流的 SDP，不用在这里配；key 必须与发端一致。
@@ -99,6 +108,11 @@ void  player_dump(void *ctx, char *str, int len, int page);
 #define PLAYER_KEY_AVSYNC_MODE    "i_avts_sync_mode" // set/get, audio & video sync mode, 0 - auto, 1 - file mode, 2 - live mode without avts sync, 3 - live mode with avts sync
 #define PLAYER_KEY_AUDIO_NPKT     "i_audio_buf_npkt" // set/get, audio packet buffer size
 #define PLAYER_KEY_VIDEO_NPKT     "i_video_buf_npkt" // set/get, video packet buffer size
+#define PLAYER_KEY_STEP           "i_step"      // set only, 1 - step forward one frame, -1 - step backward one frame (keeps paused)
+#define PLAYER_KEY_VOLUME         "i_volume"    // set/get, software volume in dB, range [-30, +12], 0 = 0dB
+#define PLAYER_KEY_SPEED_TYPE     "i_speed_type"// set/get, 0 - speed by resample (pitch changes), 1 - sonic (pitch unchanged)
+#define PLAYER_KEY_SRC_RECT       "s_src_rect"  // set/get, source crop rect "x,y,w,h" in pixels, NULL/""/"0,0,0,0" restore full picture; get writes int[4]
+#define PLAYER_KEY_DATARATE       "i_datarate"  // get only, data rate in bytes/s; if val != NULL writes int[3] = {audio, video, total}, return total
 
 #if defined(__cplusplus) || defined(c_plusplus)
 }
