@@ -91,6 +91,9 @@ static int ui_now_ms(void)
 #ifndef VK_ESCAPE
 #define VK_ESCAPE     0x1B
 #endif
+#ifndef VDEV_KEY_RESIZE
+#define VDEV_KEY_RESIZE "s_resize"
+#endif
 
 #define UI_TOP_BASE      40
 #define UI_BOTTOM_BASE   78
@@ -188,6 +191,7 @@ typedef struct {
     int   swallow_up;
     int   zoom_armed;       // zoom selection mode active (from ZOOM button or drag)
     int   zoom_active;      // source crop rect currently applied
+    int   rotate;           // surface 0 rotation in degrees: 0 / 90 / 180 / 270
     int   sel_x0, sel_y0, sel_x1, sel_y1; // selection in window coords
     int   right_cancel;
     int   vol_saved_db;
@@ -829,7 +833,9 @@ static char* gen_file_name(char *name, int len, char *ext)
 static void update_surface_layout(MYAPP *app)
 {
     // surface 0 covers the whole window; video letterbox/stretch is handled inside ffrender/vdev
-    vdev_set(app->vdev, VDEV_KEY_SURFACE_PARAMS, "pixfmt:argb,parent:-1,sw:1,sh:1,sx:0,sy:0,letterbox:0");
+    char val[160];
+    snprintf(val, sizeof(val), "pixfmt:argb,parent:-1,sw:1,sh:1,sx:0,sy:0,letterbox:0,rotate:%d", app->rotate);
+    vdev_set(app->vdev, VDEV_KEY_SURFACE_PARAMS, val);
 }
 
 static void set_surface_hidden(MYAPP *app, int idx)
@@ -991,14 +997,15 @@ static void player_toggle_pause(MYAPP *app)
     app->last_active_ms = ui_now_ms();
 }
 
-static void player_toggle_record(MYAPP *app)
+static void player_toggle_record(MYAPP *app, const char *fixed)
 {
     char file[256];
     if (player_get(app->player, PLAYER_KEY_RECORDING, NULL)) {
         player_set(app->player, PLAYER_KEY_RECFILE, NULL);
         printf("recording stopped\n");
     } else {
-        gen_file_name(file, sizeof(file), "avi");
+        if (fixed) snprintf(file, sizeof(file), "%s", fixed);
+        else       gen_file_name(file, sizeof(file), "avi");
         player_set(app->player, PLAYER_KEY_RECFILE, file);
         printf("recording started: %s\n", file);
     }
@@ -1051,6 +1058,49 @@ static void player_step(MYAPP *app, int dir)
     app->play_completed = 0;
     app->dirty_top = 1;
     app->dirty_bottom = 1;
+    app->last_active_ms = ui_now_ms();
+}
+
+static void player_toggle_stretch(MYAPP *app)
+{
+    int v = !player_get(app->player, PLAYER_KEY_STRETCH, NULL);
+    player_set(app->player, PLAYER_KEY_STRETCH, (void*)(intptr_t)v);
+    printf("stretch: %s\n", v ? "on" : "off");
+    fflush(stdout);
+    app->need_redraw = 1;
+    app->dirty_top = 1;
+    app->dirty_bottom = 1;
+    app->last_active_ms = ui_now_ms();
+}
+
+static void player_toggle_rotate(MYAPP *app)
+{
+    if (!app->vdev) return;
+    app->rotate = (app->rotate + 90) % 360;
+    update_surface_layout(app);
+    app->need_redraw = 1;
+    app->last_active_ms = ui_now_ms();
+    printf("rotate: %d\n", app->rotate);
+    fflush(stdout);
+}
+
+static void player_resize_to_video(MYAPP *app)
+{
+    if (!app->vdev) return;
+    if ((int)vdev_get(app->vdev, VDEV_KEY_FULLSCREEN, NULL)) {
+        printf("resize: ignored in fullscreen\n");
+        fflush(stdout);
+        return;
+    }
+    int vw = (int)player_get(app->player, PLAYER_KEY_VIDEO_WIDTH , NULL);
+    int vh = (int)player_get(app->player, PLAYER_KEY_VIDEO_HEIGHT, NULL);
+    if (vw <= 0 || vh <= 0) return;
+    if (app->rotate == 90 || app->rotate == 270) { int t = vw; vw = vh; vh = t; }
+    char val[64];
+    snprintf(val, sizeof(val), "%d,%d", vw, vh);
+    int ret = (int)vdev_set(app->vdev, VDEV_KEY_RESIZE, val);
+    printf("resize: %dx%d (%s)\n", vw, vh, ret == 0 ? "ok" : "failed");
+    fflush(stdout);
     app->last_active_ms = ui_now_ms();
 }
 
@@ -1546,14 +1596,16 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
             if (ctrl) {
                 // 与 v1.9 testplayer（player.rc 的 accelerator）保持一致：全部为 Ctrl 组合键
                 // v1.9 的 Ctrl+A/V(切流)、Ctrl+D(清晰度)、Ctrl+E(效果)、Ctrl+L(livedesk)、
-                // Ctrl+M(视频模式)、Ctrl+R(渲染类型)、Ctrl+W(窗口适配)、Ctrl+X(旋转)、Ctrl+Y(目标检测)
-                // 在 v2 中暂无对应能力，不处理。
+                // Ctrl+R(渲染类型)、Ctrl+Y(目标检测) 在 v2 中暂无对应能力，不处理。
                 switch (len) {
                 case 'O':     player_open_dialog(app);       break;
+                case 'M':     player_toggle_stretch(app);    break;
                 case VK_DOWN: player_adjust_speed(app, -10); break;
                 case VK_UP:   player_adjust_speed(app, +10); break;
                 case 'T':     player_toggle_speed_type(app); break;
-                case 'C':     player_toggle_record(app);     break;
+                case 'X':     player_toggle_rotate(app);     break;
+                case 'C':     player_toggle_record(app, "record.mp4"); break;
+                case 'W':     player_resize_to_video(app);   break;
                 case 'I':
                     app->datarate_show = !app->datarate_show;
                     printf("datarate: %s\n", app->datarate_show ? "on" : "off");
@@ -1570,10 +1622,10 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
                 case ' ':
                     player_toggle_pause(app);
                     break;
-                case 'S': player_set(app->player, PLAYER_KEY_STRETCH, (void*)(intptr_t)(!player_get(app->player, PLAYER_KEY_STRETCH, NULL))); app->last_active_ms = ui_now_ms(); break;
+                case 'S': player_toggle_stretch(app); break;
                 case VK_OEM_MINUS: player_adjust_speed(app, -10); break;
                 case VK_OEM_PLUS:  player_adjust_speed(app, +10); break;
-                case 'R': player_toggle_record(app); break;
+                case 'R': player_toggle_record(app, NULL); break;
                 case 'P': player_take_snapshot(app); break;
                 case 'O': player_open_dialog(app);   break;
                 case '0': reset_zoom(app);           break;
