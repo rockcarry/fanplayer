@@ -9,6 +9,7 @@
 
 #include "libavutil/time.h"
 #include "libavutil/pixdesc.h"
+#include "libavutil/frame.h"
 #include "libswresample/swresample.h"
 #include "libswscale/swscale.h"
 
@@ -79,6 +80,10 @@ typedef struct {
     PFN_PLAYER_CB      callback;
     void              *cbctx;
 
+    // last software-rendered frame, kept for redraw after vdev surface resize/lost
+    pthread_mutex_t    lock;
+    AVFrame           *last_frame;
+
     char snapshot[PATH_MAX];
 } RENDER;
 
@@ -135,6 +140,7 @@ void* render_init(void *type, PFN_PLAYER_CB callback, void *cbctx)
     render->vol_zerodb      = swvol_scaler_init(render->vol_scaler, SW_VOLUME_MINDB, SW_VOLUME_MAXDB);
     render->vol_curvol      = render->vol_zerodb;
     render->vol_curdb       = 0;
+    pthread_mutex_init(&render->lock, NULL);
     return render;
 }
 
@@ -145,6 +151,8 @@ void render_exit(void *ctx)
     if (render->swr_context ) swr_free(&render->swr_context);
     if (render->sws_context ) sws_freeContext(render->sws_context);
     if (render->sonic_stream) sonicDestroyStream((sonicStream)render->sonic_stream);
+    if (render->last_frame  ) av_frame_free(&render->last_frame);
+    pthread_mutex_destroy(&render->lock);
     free(render);
 }
 
@@ -323,33 +331,10 @@ static void render_video_sync(RENDER *render, AVFrame *video, int drop)
     if (!drop && tick_sleep > 0) av_usleep(tick_sleep * 1000);
 }
 
-// 渲染一帧视频。hw=1 时优先走硬解零拷贝路径：把外部解码表面（DXVA2 的 IDirect3DSurface9*）
-// 交给应用/渲染端直接呈现，成功（或 drop）返回 1；不支持或提交失败返回 0，由调用方回退下载路径。
-// hw=0 走软件 sws 路径，有效帧返回 1，无效帧返回 0。
-int render_video(void *ctx, AVFrame *video, int npkt, int hw)
+// 软件 sws 路径：把 video 帧画到 vdev surface 0（调用方需持有 render->lock）
+static int render_video_draw_sw(RENDER *render, AVFrame *video)
 {
-    RENDER *render = (RENDER*)ctx;
-    if (!render || !video) return 0;
-    if (video->width <= 0 || video->height <= 0 || (!video->data[0] && !video->data[3])) return 0;
-    int drop = render->avts_sync_mode >= PLAYER_AVSYNC_MODE_LIVE_SYNC0 && render->video_buf_npkt < npkt;
-
-    if (hw) {
-        if (!drop) {
-            EXTERNAL_SURFACE ext = {0};
-            render_calc_src_rect(render, video, &ext.src_x, &ext.src_y, &ext.src_w, &ext.src_h);
-            ext.surface = video->data[3];
-            ext.width   = video->width;
-            ext.height  = video->height;
-            ext.stretch = !!(render->flags & FLAG_STRETCH);
-            if (!ext.surface) return 0;
-            if (!render->callback(render->cbctx, PLAYER_VDEV_POST_SURFACE, &ext, sizeof(ext))) return 0;
-        }
-        render_video_sync(render, video, drop);
-        return 1;
-    }
-
-    if (drop) goto handle_avts_sync;
-
+    if (!video || video->width <= 0 || video->height <= 0 || (!video->data[0] && !video->data[3])) return 0;
     int cx, cy, cw, ch;
     render_calc_src_rect(render, video, &cx, &cy, &cw, &ch);
 
@@ -401,6 +386,50 @@ int render_video(void *ctx, AVFrame *video, int npkt, int hw)
         sws_scale(render->sws_context, (const uint8_t**)src_data, src_linesize, 0, render->sws_src_height, dstpic.data, dstpic.linesize);
     }
     render->callback(render->cbctx, PLAYER_VDEV_UNLOCK, NULL, 0);
+    return 1;
+}
+
+static void render_redraw_locked(RENDER *render)
+{
+    if (render->last_frame && render->last_frame->width > 0 && render->last_frame->height > 0)
+        render_video_draw_sw(render, render->last_frame);
+}
+
+// 渲染一帧视频。hw=1 时优先走硬解零拷贝路径：把外部解码表面（DXVA2 的 IDirect3DSurface9*）
+// 交给应用/渲染端直接呈现，成功（或 drop）返回 1；不支持或提交失败返回 0，由调用方回退下载路径。
+// hw=0 走软件 sws 路径，有效帧返回 1，无效帧返回 0。
+int render_video(void *ctx, AVFrame *video, int npkt, int hw)
+{
+    RENDER *render = (RENDER*)ctx;
+    if (!render || !video) return 0;
+    if (video->width <= 0 || video->height <= 0 || (!video->data[0] && !video->data[3])) return 0;
+    int drop = render->avts_sync_mode >= PLAYER_AVSYNC_MODE_LIVE_SYNC0 && render->video_buf_npkt < npkt;
+
+    if (hw) {
+        if (!drop) {
+            EXTERNAL_SURFACE ext = {0};
+            render_calc_src_rect(render, video, &ext.src_x, &ext.src_y, &ext.src_w, &ext.src_h);
+            ext.surface = video->data[3];
+            ext.width   = video->width;
+            ext.height  = video->height;
+            ext.stretch = !!(render->flags & FLAG_STRETCH);
+            if (!ext.surface) return 0;
+            if (!render->callback(render->cbctx, PLAYER_VDEV_POST_SURFACE, &ext, sizeof(ext))) return 0;
+        }
+        render_video_sync(render, video, drop);
+        return 1;
+    }
+
+    if (drop) goto handle_avts_sync;
+
+    pthread_mutex_lock(&render->lock);
+    if (!render->last_frame) render->last_frame = av_frame_alloc();
+    if (render->last_frame) {
+        av_frame_unref(render->last_frame);
+        if (av_frame_ref(render->last_frame, video) < 0) av_frame_unref(render->last_frame);
+    }
+    render_video_draw_sw(render, video);
+    pthread_mutex_unlock(&render->lock);
 
 // 标签后面必须跟一条语句，而这里紧跟的是声明（drop 分支跳过来时这些变量必须先初始化，
 // 所以只能写在这里、不能提到函数开头）⇒ 用一个空语句占位（C23 之前都这么写）
@@ -449,11 +478,22 @@ long render_set(void *ctx, char *key, void *val)
         }
         render->src_rect_x = x; render->src_rect_y = y; render->src_rect_w = w; render->src_rect_h = h;
         render->flags |= FLAG_UPDATE;
+        pthread_mutex_lock(&render->lock);
+        render_redraw_locked(render);
+        pthread_mutex_unlock(&render->lock);
     }
     else if (strcmp(key, PLAYER_KEY_STRETCH) == 0) {
         if ((intptr_t)val) render->flags |= FLAG_STRETCH;
         else render->flags &= ~FLAG_STRETCH;
         render->flags |= FLAG_UPDATE;
+        pthread_mutex_lock(&render->lock);
+        render_redraw_locked(render);
+        pthread_mutex_unlock(&render->lock);
+    }
+    else if (strcmp(key, PLAYER_KEY_REDRAW) == 0) {
+        pthread_mutex_lock(&render->lock);
+        render_redraw_locked(render);
+        pthread_mutex_unlock(&render->lock);
     }
     else if (strcmp(key, PLAYER_KEY_SNAPSHOT) == 0 && val) {
         strncpy(render->snapshot, val, sizeof(render->snapshot) - 1);

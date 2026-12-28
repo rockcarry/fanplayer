@@ -129,11 +129,15 @@ void  player_dump(void *ctx, char *str, int len, int page);
 #define PLAYER_KEY_AVSYNC_MODE    "i_avts_sync_mode" // set/get, audio & video sync mode, 0 - auto, 1 - file mode, 2 - live mode without avts sync, 3 - live mode with avts sync
 #define PLAYER_KEY_AUDIO_NPKT     "i_audio_buf_npkt" // set/get, audio packet buffer size
 #define PLAYER_KEY_VIDEO_NPKT     "i_video_buf_npkt" // set/get, video packet buffer size
-#define PLAYER_KEY_STEP           "i_step"      // set only, 1 - step forward one frame, -1 - step backward one frame (keeps paused)
-#define PLAYER_KEY_VOLUME         "i_volume"    // set/get, software volume in dB, range [-30, +12], 0 = 0dB
-#define PLAYER_KEY_SPEED_TYPE     "i_speed_type"// set/get, 0 - speed by resample (pitch changes), 1 - sonic (pitch unchanged)
-#define PLAYER_KEY_SRC_RECT       "s_src_rect"  // set/get, source crop rect "x,y,w,h" in pixels, NULL/""/"0,0,0,0" restore full picture; get writes int[4]
-#define PLAYER_KEY_DATARATE       "i_datarate"  // get only, data rate in bytes/s; if val != NULL writes int[3] = {audio, video, total}, return total
+#define PLAYER_KEY_STEP           "i_step"           // set only, 1 - step forward one frame, -1 - step backward one frame (keeps paused)
+#define PLAYER_KEY_VOLUME         "i_volume"         // set/get, software volume in dB, range [-30, +12], 0 = 0dB
+#define PLAYER_KEY_SPEED_TYPE     "i_speed_type"     // set/get, 0 - speed by resample (pitch changes), 1 - sonic (pitch unchanged)
+#define PLAYER_KEY_SRC_RECT       "s_src_rect"       // set/get, source crop rect "x,y,w,h" in pixels, NULL/""/"0,0,0,0" restore full picture; get writes int[4]
+#define PLAYER_KEY_DATARATE       "i_datarate"       // get only, data rate in bytes/s; if val != NULL writes int[3] = {audio, video, total}, return total
+#define PLAYER_KEY_VIDEO_CODEC    "s_video_codec"    // get only, get video codec name string, e.g. "h264"
+#define PLAYER_KEY_VIDEO_FPS      "i_video_fps"      // get only, get video frame rate (may be 0 if unknown)
+#define PLAYER_KEY_HWDEC          "s_hwdec"          // get only, get active hardware decoder name (empty string if software decoding)
+#define PLAYER_KEY_REDRAW         "i_redraw"         // set only, redraw last video frame (e.g. after window resize while paused)
 
 #if defined(__cplusplus) || defined(c_plusplus)
 }

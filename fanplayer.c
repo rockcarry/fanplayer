@@ -1279,6 +1279,15 @@ long player_get(void *ctx, char *key, void *val)
         return (player->vcodec_context ? player->video_oheight : 0);
     }
     if (strcmp(key, PLAYER_KEY_VERSION) == 0) return (long)FANPLAYER_VERSION;
+    if (strcmp(key, PLAYER_KEY_VIDEO_CODEC) == 0) {
+        enum AVCodecID codec = player->vcodec_context ? player->vcodec_context->codec_id : (enum AVCodecID)player->video_codecid;
+        return (long)avcodec_get_name(codec);
+    }
+    if (strcmp(key, PLAYER_KEY_VIDEO_FPS) == 0) return player->video_frame_rate;
+    if (strcmp(key, PLAYER_KEY_HWDEC) == 0) {
+        int hw = player->vcodec_context && player->vcodec_context->hw_device_ctx && player->hwdec_str[0];
+        return hw ? (long)player->hwdec_str : 0;
+    }
     if (strcmp(key, PLAYER_KEY_URL    ) == 0) return (long)player->url;
     if (strcmp(key, PLAYER_KEY_STATE  ) == 0) {
         if (player->status & PS_R_PAUSE) return 2;
