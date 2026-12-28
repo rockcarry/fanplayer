@@ -218,6 +218,7 @@ typedef struct {
     int   sel_x0, sel_y0, sel_x1, sel_y1; // selection in window coords
     int   right_cancel;
     int   vol_saved_db;
+    int   top_click_ms, top_click_x, top_click_y; // 标题栏双击检测（最大化/还原）
 } MYAPP;
 
 #if defined(WITH_LIBAVDEV) || defined(WITH_LIBHW)
@@ -891,6 +892,44 @@ static int window_is_maximized(MYAPP *app)
     (void)app;
     return 0;
 #endif
+}
+
+static void toggle_window_maximize(MYAPP *app)
+{
+#ifdef WIN32
+    HWND hwnd = (HWND)(intptr_t)vdev_get(app->vdev, VDEV_KEY_HWND, NULL);
+    if (hwnd) ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+    app->dirty_top = 1;
+#else
+    (void)app;
+#endif
+}
+
+// 顶部标题栏双击检测：Windows 用系统双击时间/距离，其它平台用 500ms/4px
+static int top_click_is_double(MYAPP *app, int x, int y)
+{
+    int now = ui_now_ms();
+#ifdef WIN32
+    int within_ms = (int)GetDoubleClickTime();
+    int tol_x = GetSystemMetrics(SM_CXDOUBLECLK) / 2;
+    int tol_y = GetSystemMetrics(SM_CYDOUBLECLK) / 2;
+#else
+    int within_ms = 500;
+    int tol_x = 4;
+    int tol_y = 4;
+#endif
+    int dx = x - app->top_click_x, dy = y - app->top_click_y;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    if (app->top_click_ms != 0 && now - app->top_click_ms <= within_ms &&
+        dx <= tol_x && dy <= tol_y) {
+        app->top_click_ms = 0; // 一次双击后重新计时，三连击不会来回切换
+        return 1;
+    }
+    app->top_click_ms = now;
+    app->top_click_x = x;
+    app->top_click_y = y;
+    return 0;
 }
 
 static char* gen_file_name(char *name, int len, char *ext)
@@ -1832,11 +1871,11 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
 #endif
                 } else if (ui_hit_top_maximize(app, mx, my)) {
                     app->swallow_up = 0;
-#ifdef WIN32
-                    HWND hwnd = (HWND)(intptr_t)vdev_get(app->vdev, VDEV_KEY_HWND, NULL);
-                    if (hwnd) ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
-#endif
-                    app->dirty_top = 1;
+                    toggle_window_maximize(app);
+                } else if (top_click_is_double(app, mx, my)) {
+                    // 双击顶部标题栏空白处：切换最大化/还原
+                    app->swallow_up = 1;
+                    toggle_window_maximize(app);
                 } else {
 #ifdef WIN32
                     // frameless window: drag by pressing and moving on the top bar

@@ -19,6 +19,13 @@ if WIN32
 # 程序图标资源（libhw vdev-win32.c 里按资源 ID 1 加载）；windres 生成 coff 目标文件后链入 exe
 # 注意不要叫 fanplayer.o：libtool 编译 libfanplayer 的 fanplayer.c 时也会产出同名对象
 fanplayer_LDADD  += fanplayer_icon.o
+# Windows 发布单文件 exe：显式链接静态 .a，避免 ld 优先选中 SDK/工具链里的
+# libssl.dll.a / libcrypto.dll.a / libpthread.dll.a 而产生对
+# libssl-1_1.dll / libcrypto-1_1.dll / libwinpthread-1.dll 的运行时依赖。
+# （libtool 会剥掉 pkg-config 里的 -Wl,-Bstatic 标记，所以不能用 -lssl -lpthread）
+# libpthread.dll.a 与 libpthread.a 同在工具链目录，ld 默认优先选 .dll.a；
+# 用 -l:libpthread.a 精确指定静态库文件名。
+fanplayer_LDADD  += $(libdir)/libssl.a $(libdir)/libcrypto.a -l:libpthread.a
 WINDRES = $(CROSS_COMPILE)windres
 fanplayer_icon.o: fanplayer.rc res/player.ico
 	$(WINDRES) -O coff -i $< -o $@

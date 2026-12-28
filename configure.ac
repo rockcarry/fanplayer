@@ -112,6 +112,15 @@ esac
 AM_CONDITIONAL([WIN32], [test "x$win32" = "xyes"])
 AM_CONDITIONAL([LINUX], [test "x$linux" = "xyes"])
 
+# Windows 单文件 exe：libtool 会把 LDFLAGS 里的 -lssl/-lcrypto 并进
+# libfanplayer.la 的 dependency_libs，并剥掉 -Wl,-Bstatic，导致 ld 优先选中
+# SDK/工具链里的 libssl.dll.a/libcrypto.dll.a/libpthread.dll.a。
+# win32 下去掉这些动态 -lssl/-lcrypto，改由 Makefile.am 的 WIN32 分支显式
+# 链接 libssl.a/libcrypto.a（静态 .a 会出现在最终链接命令的末尾）。
+AS_IF([test "x$win32" = "xyes"], [
+  LDFLAGS=`echo " $LDFLAGS " | sed -e 's/ -Wl,-Bstatic / /g' -e 's/ -Wl,-Bdynamic / /g' -e 's/ -lssl / /g' -e 's/ -lcrypto / /g'`
+])
+
 # Checks for Optional Features
 AC_ARG_ENABLE(debug, [AS_HELP_STRING([--enable-debug], [enable debug mode [default=no]])], [], [debug=no])
 AM_CONDITIONAL([ENABLE_DEBUG], [test x"$enable_debug" = x"yes"])
