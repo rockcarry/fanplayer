@@ -225,6 +225,7 @@ typedef struct {
     int   drag_mode;        // 0 none, 1 progress drag, 2 volume drag, 3 zoom selection drag
     int   drag_x;
     int   swallow_up;
+    int   pressed_btn;      // LBTNDOWN 命中的按钮 id（BTN_NONE = 无）；放开时仍在同一按钮上才执行
     int   zoom_armed;       // zoom selection mode active (from ZOOM button or drag)
     int   zoom_active;      // source crop rect currently applied
     int   rotate;           // surface 0 rotation in degrees: 0 / 90 / 180 / 270
@@ -1295,6 +1296,7 @@ static void remote_enter(MYAPP *app)
     app->remote_alt_down      = 0;
     app->remote_ctrl_suppress = app->remote_ctrl_down;
     app->remote_l_suppress    = 1;
+    app->pressed_btn          = BTN_NONE;
     app->zoom_armed = 0;
 #ifdef WIN32
     {
@@ -1327,6 +1329,7 @@ static void remote_leave(MYAPP *app)
     app->remote_inactive = 0;
     app->remote_ctrl_suppress = 0;
     app->remote_l_suppress = 0;
+    app->pressed_btn = BTN_NONE;
 #ifdef WIN32
     if (app->remote_cursor_hidden) {
         vdev_set(app->vdev, VDEV_KEY_CURSOR_HIDE, (void*)0);
@@ -2038,6 +2041,68 @@ static int refresh_window_metrics(MYAPP *app)
 }
 #endif
 
+// 当前坐标命中的可点击 UI 按钮 id（BTN_NONE = 不在任何按钮上）；与 LBTNDOWN 的判定顺序一致
+static int ui_btn_hit_id(MYAPP *app, int x, int y)
+{
+    if (app->bottom_shown == 1 && y >= app->win_h - app->L.bottom_h) {
+        int idx = ui_hit_bottom(app, x, y);
+        return idx >= 0 ? app->L.hits[idx].id : BTN_NONE;
+    }
+    if (app->bars_shown == 1 && y < app->L.top_h) {
+        if (ui_hit_top_close(app, x, y))    return BTN_CLOSE;
+        if (ui_hit_top_minimize(app, x, y)) return BTN_MINIMIZE;
+        if (ui_hit_top_maximize(app, x, y)) return BTN_MAXIMIZE;
+    }
+    return BTN_NONE;
+}
+
+// 按钮点击动作：按下时只记录 pressed_btn，鼠标放开且仍落在同一按钮上才调用这里
+static void ui_btn_activate(MYAPP *app, int id)
+{
+    switch (id) {
+    case BTN_PLAY:        player_toggle_pause(app); break;
+    case BTN_PREV:        player_step(app, -1); break;
+    case BTN_NEXT:        player_step(app, +1); break;
+    case BTN_OPEN:        player_open_dialog(app); break;
+    case BTN_SPEED_DEC:   player_adjust_speed(app, -10); break;
+    case BTN_SPEED_INC:   player_adjust_speed(app, +10); break;
+    case BTN_SPEED_RESET: player_set_speed(app, 100); break;
+    case BTN_SPEED_MODE:  player_toggle_speed_type(app); break;
+    case BTN_VOL_ICON:    player_toggle_mute(app); break;
+    case BTN_ZOOM:
+        app->zoom_armed = 1;
+        app->dirty_sel = 1;
+        app->last_active_ms = ui_now_ms();
+        break;
+    case BTN_RESTORE:
+        if (app->zoom_active) reset_zoom(app);
+        break;
+    case BTN_FULLSCREEN: {
+        int fs = (int)vdev_get(app->vdev, VDEV_KEY_FULLSCREEN, NULL);
+        vdev_set(app->vdev, VDEV_KEY_FULLSCREEN, (void*)(intptr_t)(fs ? 0 : 1));
+        app->dirty_top = 1;
+        app->dirty_bottom = 1;
+        app->last_active_ms = ui_now_ms();
+        break;
+    }
+    case BTN_CLOSE:
+        vdev_set(app->vdev, VDEV_KEY_STATE, (void*)0);
+        break;
+    case BTN_MINIMIZE:
+#ifdef WIN32
+        {
+            HWND hwnd = (HWND)(intptr_t)vdev_get(app->vdev, VDEV_KEY_HWND, NULL);
+            if (hwnd) ShowWindow(hwnd, SW_MINIMIZE);
+        }
+#endif
+        break;
+    case BTN_MAXIMIZE:
+        toggle_window_maximize(app);
+        break;
+    default: break;
+    }
+}
+
 static long my_idev_cb(void *cbctx, int type, void *buf, int len)
 {
     MYAPP *app  = cbctx;
@@ -2180,63 +2245,35 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
             if (app->bottom_shown == 1 && my >= app->win_h - app->L.bottom_h) {
                 int idx = ui_hit_bottom(app, mx, my);
                 app->swallow_up = 1;
+                app->pressed_btn = BTN_NONE;
                 if (idx >= 0) {
                     int id = app->L.hits[idx].id;
-                    switch (id) {
-                    case BTN_PROGRESS:
+                    if (id == BTN_PROGRESS) {
                         app->drag_mode = 1;
                         app->drag_x = mx;
                         app->swallow_up = 0;
                         app->dirty_bottom = 1;
-                        break;
-                    case BTN_PLAY:        player_toggle_pause(app); break;
-                    case BTN_PREV:        player_step(app, -1); break;
-                    case BTN_NEXT:        player_step(app, +1); break;
-                    case BTN_OPEN:        player_open_dialog(app); break;
-                    case BTN_SPEED_DEC:   player_adjust_speed(app, -10); break;
-                    case BTN_SPEED_INC:   player_adjust_speed(app, +10); break;
-                    case BTN_SPEED_RESET: player_set_speed(app, 100); break;
-                    case BTN_SPEED_MODE:  player_toggle_speed_type(app); break;
-                    case BTN_VOL_ICON:    player_toggle_mute(app); break;
-                    case BTN_VOL_SLIDER:
+                    } else if (id == BTN_VOL_SLIDER) {
                         app->drag_mode = 2;
                         app->swallow_up = 0;
                         apply_volume_db(app, volume_from_x(app, mx));
-                        break;
-                    case BTN_ZOOM:
-                        app->zoom_armed = 1;
-                        app->dirty_sel = 1;
-                        app->last_active_ms = ui_now_ms();
-                        break;
-                    case BTN_RESTORE:
-                        if (app->zoom_active) reset_zoom(app);
-                        break;
-                    case BTN_FULLSCREEN: {
-                        int fs = (int)vdev_get(app->vdev, VDEV_KEY_FULLSCREEN, NULL);
-                        vdev_set(app->vdev, VDEV_KEY_FULLSCREEN, (void*)(intptr_t)(fs ? 0 : 1));
-                        app->dirty_top = 1;
-                        app->dirty_bottom = 1;
-                        app->last_active_ms = ui_now_ms();
-                        break;
-                    }
-                    default: break;
+                    } else {
+                        // 按钮：按下只记录，放开时仍在同一按钮上才执行（见 LBTNUP）
+                        app->pressed_btn = id;
                     }
                 }
                 break;
             }
             if (app->bars_shown == 1 && my < app->L.top_h) {
+                int topid;
                 app->swallow_up = 1;
-                if (ui_hit_top_close(app, mx, my)) {
-                    vdev_set(app->vdev, VDEV_KEY_STATE, (void*)0);
-                } else if (ui_hit_top_minimize(app, mx, my)) {
-                    app->swallow_up = 0;
-#ifdef WIN32
-                    HWND hwnd = (HWND)(intptr_t)vdev_get(app->vdev, VDEV_KEY_HWND, NULL);
-                    if (hwnd) ShowWindow(hwnd, SW_MINIMIZE);
-#endif
-                } else if (ui_hit_top_maximize(app, mx, my)) {
-                    app->swallow_up = 0;
-                    toggle_window_maximize(app);
+                app->pressed_btn = BTN_NONE;
+                if (ui_hit_top_close(app, mx, my))         topid = BTN_CLOSE;
+                else if (ui_hit_top_minimize(app, mx, my)) topid = BTN_MINIMIZE;
+                else if (ui_hit_top_maximize(app, mx, my)) topid = BTN_MAXIMIZE;
+                else                                       topid = BTN_NONE;
+                if (topid != BTN_NONE) {
+                    app->pressed_btn = topid;   // 窗口按钮同样放开时在同一按钮上才执行
                 } else if (top_click_is_double(app, mx, my)) {
                     // 双击顶部标题栏空白处：切换最大化/还原
                     app->swallow_up = 1;
@@ -2254,6 +2291,7 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
                 }
                 break;
             }
+            app->pressed_btn = BTN_NONE;
             app->pending_left = 1;
             app->ldown_x = mx;
             app->ldown_y = my;
@@ -2271,6 +2309,14 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
         app->mouse_x = idev->curr_mouse_x;
         app->mouse_y = idev->curr_mouse_y;
         app->last_active_ms = ui_now_ms();
+        if (app->pressed_btn != BTN_NONE) {
+            int id = app->pressed_btn;
+            app->pressed_btn = BTN_NONE;
+            app->swallow_up = 0;
+            if (ui_btn_hit_id(app, app->mouse_x, app->mouse_y) == id)
+                ui_btn_activate(app, id);
+            break;
+        }
         if (app->swallow_up) { app->swallow_up = 0; break; }
         if (app->drag_mode == 1) {
             int pos = progress_pos_ms_at(app, app->drag_x);
