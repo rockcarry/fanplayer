@@ -1428,6 +1428,13 @@ static void update_base_name(MYAPP *app, const char *file)
     const char *base = file;
     for (const char *p = file; *p; p++)
         if (*p == '/' || *p == '\\') base = p + 1;
+    // 内置 SDF 字库只含 ASCII 0x20~0x7E，非 ASCII 文件名不显示（否则全是 '?'）
+    for (const unsigned char *p = (const unsigned char *)base; *p; p++) {
+        if (*p >= 0x80) {
+            app->base_name[0] = '\0';
+            return;
+        }
+    }
     snprintf(app->base_name, sizeof(app->base_name), "%.*s", (int)sizeof(app->base_name) - 1, base);
 }
 
