@@ -948,8 +948,16 @@ static char* gen_file_name(char *name, int len, char *ext)
 static void update_surface_layout(MYAPP *app)
 {
     // surface 0 covers the whole window; video letterbox/stretch is handled inside ffrender/vdev
+    // win32 软件渲染优先用打包 YUYV（2B/px）：vdev 探测 D3DFMT_YUY2/UYVY 并自动回退，
+    // 实际格式通过 PLAYER_VDEV_LOCK 回调里的 i_surface_pixfmt 协商给 ffrender；
+    // lnxipc 合成器目前仅支持 ARGB surface。
+#ifdef WIN32
+    const char *pixfmt = "yuyv";
+#else
+    const char *pixfmt = "argb";
+#endif
     char val[160];
-    snprintf(val, sizeof(val), "pixfmt:argb,parent:-1,sw:1,sh:1,sx:0,sy:0,letterbox:0,rotate:%d", app->rotate);
+    snprintf(val, sizeof(val), "pixfmt:%s,parent:-1,sw:1,sh:1,sx:0,sy:0,letterbox:0,rotate:%d", pixfmt, app->rotate);
     vdev_set(app->vdev, VDEV_KEY_SURFACE_PARAMS, val);
 }
 
@@ -1999,7 +2007,11 @@ static long my_player_cb(void *cbctx, int msg, void *buf, int len)
             surf->h       = bmp ? bmp->height : 0;
             surf->data    = bmp ? bmp->pdata  : NULL;
             surf->stride  = bmp ? bmp->stride : 0;
-            surf->format  = SURFACE_FMT_RGB32;
+            // 回调格式协商：按 vdev 实际创建的 surface 像素格式告知 ffrender（YUYV/UYVY/ARGB）
+            long pixfmt   = vdev_get(app->vdev, VDEV_KEY_SURFACE_PIXFMT "0", NULL);
+            if      (pixfmt == VDEV_PIXFMT_YUYV) surf->format = SURFACE_FMT_YUYV422;
+            else if (pixfmt == VDEV_PIXFMT_UYVY) surf->format = SURFACE_FMT_UYVY422;
+            else                                 surf->format = SURFACE_FMT_RGB32;
             surf->cdepth  = bmp ? bmp->cdepth : 32;
             app->surf_w   = surf->w;
             app->surf_h   = surf->h;

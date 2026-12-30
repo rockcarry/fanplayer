@@ -189,7 +189,7 @@ v2 现状：`ffrdpsrc` 的 TLV 已定义 `type=3 ctrl`（目前仅 `FFRDPAV_CTRL
 
 ## 5. 已知问题：全屏播放卡顿（渲染同步阻塞解码线程）
 
-> 状态：已定位（2026-12-27），待后续轮次修复。
+> 状态：已修复（2026-12-30）；见 5.4 修复记录。
 
 ### 5.1 现象与结论
 
@@ -224,3 +224,26 @@ v2 链路（全同步、无队列）：
 3. **消除 UI 线程的无条件全帧重绘**：`testplayer` 主循环仅在进度条需要更新时标记脏 surface；`vdev_render` 支持脏标记/只上传变化的 surface，或进度条/overlay 并入渲染线程同一帧呈现，避免每 100ms 重复上传整幅视频帧并与视频线程争锁、重复 Present。
 4. **降低锁粒度**：`vdev_lock` 的 surface 写锁与 `vdev_render` 呈现锁分离（或每 surface 独立锁），`sws_scale` 期间不要长期持有全局锁，`Present` 不在持锁状态执行。
 5. 修复后用 Windows 真机复测：小窗 vs 全屏下的解码线程单帧耗时（`vdev_lock`+`sws_scale`+`vdev_unlock`+`vdev_render` 分段计时、`Present` 耗时、解码线程帧间隔与丢帧数）。
+
+### 5.4 修复记录（2026-12-30）
+
+- 最终方案：**把渲染队列 + 独立渲染线程放在 ffrender 内部**（vdev 保持同步渲染，不再有 renderasync），音视频同步 sleep 在渲染线程里、在显示时刻之前完成，然后同步绘制并呈现：
+  - `fanplayer/ffrender.c`：`RENDER` 增加帧队列（默认 3 槽 `AVFrame` 引用，与 v1.9 的 3 缓冲一致；槽数由 `render_init(..., queue_num)` 动态分配，缺省 3、范围夹在 [1, 8]，`fanplayer.c` 由 init params `i_render_queue` 传入，嵌入式可用 `i_render_queue:1/2` 省内存）与渲染线程 `render_thread_proc`。`render_video()` 在解码线程只对帧 `av_frame_ref` 入队（队列满才阻塞）后立即返回；渲染线程出队后 `render_process_frame()`：在 `render->lock` 内调用 `render_video_clock()` 计算本帧显示时刻与 `wait_ms`，**锁外**按 10ms 分片 `av_usleep`（分片间检查 `qstop`/`qgen` 以响应 seek/关闭），等待结束再持 `render->lock` 绘制：硬解走 `render_draw_hw_locked`（`PLAYER_VDEV_POST_SURFACE` 提交外部表面，失败或抓拍时 `av_hwframe_transfer_data` 下载回退软绘），软解走 `render_keep_last_frame` + `render_video_draw_sw`（内部回调 `PLAYER_VDEV_LOCK`/`PLAYER_VDEV_UNLOCK`，UNLOCK 回调里同步 `vdev_render` 完成上传+合成+Present）。`i_reset` 在 `render->lock` + `qlock` 下 `qgen++`、清空队列并重置 `vpts/frame_count/tick_start/tick_adjust`（及 `apts`、sonic）；`render_exit` 先停线程 join 再释放；线程创建失败时同步兜底。
+  - `apical/libhw/vdev-win32.c`：移除上一版 renderasync 尝试（渲染线程、`render_locked`/`present` 拆分等），`vdev_render` 恢复为在 `vdev->lock` 内完成重新协商、脏 surface 上传、后缓冲合成与 Present 的同步函数；`dirty` 标记仍保留，未变化的 surface 不重复上传。
+- 软解颜色转换方案 B（探测 YUYV/UYVY + 回调格式协商）：
+  - `apical/libhw/vdev-win32.c`：`SURFACE` 增加 `pixfmt_cur`（实际格式）/`pixfmt_built`/`rotate_built`，`VDEV` 增加 `pixfmt_probe[8]` 缓存。`vdev_reinit_surfaces` 重建条件加入请求格式与旋转变化；请求 `yuyv`/`uyvy` 时：旋转非 0 直接回退 ARGB；否则 `vdev_probe_yuv_pixfmt()` 探测（systemmem surface → `UpdateSurface` 到 default 纹理 → `StretchRect` 到 A8R8G8B8 RT 整条链路；不以下游驱动的 `IDirect3D9_CheckDeviceFormat` 为门控，实测本机驱动对其返回 `D3DERR_NOTAVAILABLE` 但链路实际可用），失败再试另一种打包格式，仍失败或创建失败回退 ARGB；`vdev_lock` 按 `pixfmt_cur` 给出 `cdepth`（16/32）；`vdev_set` 解析 `pixfmt:` 只改请求值，不改写 `pixfmt_cur`（避免 surface 已按回退格式创建后被上层误报成 YUYV）。
+  - `apical/libhw/vdev-win32.c` / `vdev-lnxipc.c` / `vdev.h`：`vdev_get` 新增 `VDEV_KEY_SURFACE_PIXFMT "i_surface_pixfmt"` + 索引后缀查询实际格式（`VDEV_PIXFMT_*`）。
+  - `apical/libhw/vdev-win32.c`：D3D9 固定管线直接采样 YUY2 纹理不会做 YUV→RGB（实测颜色错乱），`vdev_render` 改为：检测 `has_yuv` 后先 `Clear` 后缓冲，在 `BeginScene/EndScene` 外对每个 YUYV/UYVY surface 用 `StretchRect(纹理表面 → 后缓冲, D3DTEXF_POINT)` 做 GPU 硬件转换按 `dx/dy/dw/dh` 绘制；场景内跳过打包 YUV surface，ARGB overlay（UI/进度条/zoom 框）仍按纹理混合绘制。
+  - `fanplayer/fanplayer.h`：`SURFACE_FMT_YUYV422 = 1`、`SURFACE_FMT_UYVY422 = 15`。
+  - `fanplayer/ffrender.c`：`render_video_draw_sw` 对 YUYV/UYVY 目标在 `dstx` 为奇数时左移对齐 4:2:2 宏像素；新增 `render_clear_surface` 对打包 YUV 清成 limited-range 黑色（`0x80108010`/`0x10801080`），避免 letterbox 暗绿。
+  - `fanplayer/testplayer.c`：WIN32 surface 0 请求 `pixfmt:yuyv`；`PLAYER_VDEV_LOCK` 回调里 `vdev_get(..., "i_surface_pixfmt0", NULL)` 查询实际格式并设置 `surf->format`（YUYV422/UYVY422/RGB32）告知 ffrender；`vdev_init` 参数去掉 `renderasync`。
+- 内存优化（2026-12-30）：
+  - 播放中不常驻 `last_frame`：`ffrender.c` `RENDER` 增加 `paused` 标志（`render_set` 新增内部 key `"i_paused"`）；仅在暂停/播放完成（`fanplayer.c` `player_update_status` 检测 `PS_R_PAUSE|PS_COMPLETED` 并通知，状态变化时才调用）时 `render_process_frame`/硬解下载回退才 `render_keep_last_frame`，恢复播放时 `av_frame_unref(last_frame)` 释放全分辨率源帧。暂停时的 zoom/stretch/旋转/resize 重绘仍用 `last_frame`（暂停时渲染线程会把队列中剩余帧渲染完并保留最后一帧，与屏幕显示帧一致）；播放中重绘则靠后续新帧按新参数重绘。
+  - `fanplayer/fanplayer.h` 文档新增 init param `i_render_queue`（视频帧队列深度，[1, 8]，缺省 3）。
+- 验证（Windows 真机，屏幕 2240×1400，最大化 2240×1328，NVIDIA MX450 + Intel Iris Xe）：
+  - 软解 720p20（YUYV 实际生效，`pixfmt_cur=1`）画面颜色正确；硬解 DXVA2 零拷贝画面正确；暂停 Ctrl+X 旋转 90（软解回退 ARGB）画面/颜色正确，转回 0 度恢复 YUYV；
+  - 暂停框选 zoom/恢复、进度条 seek（软/硬解）、暂停/恢复、带音频 `fp_test_av.mp4` 播放/seek/暂停恢复均正常，画面内嵌时间码与进度一致（seek 到 00:10 后显示 00:00:09.967）；
+  - 最大化 2240×1328 渲染帧率（渲染线程实际呈现帧数）：720p20 软解 19.8~20.6fps、硬解 19~20.8fps；720p60 软解约 50~61fps、硬解约 45~60fps（硬解经 NV12→ARGB render target→后缓冲两次 StretchRect，带宽大于 YUYV 单次转换，普通窗口约 49~60fps）；
+  - 关闭耗时：`test_verify4` 12 次（播放中/暂停/播完）全部 ~108~153ms 退出，退出码 0；静默/调试日志无 StretchRect 失败或错误输出；
+  - `fanplayer.exe` 仍仅依赖 13 个 Windows 系统 DLL（openssl 静态链接）。
+  - 内存优化回归（2026-12-30）：软解暂停 zoom 画面正确（`test_sw_pause_zoom`）、软解暂停旋转 90/恢复 0 度颜色正确（`test_sw_rot`）、软解 seek/暂停/恢复关闭 178ms、硬解暂停 zoom/旋转正常、`test_verify4` 12 次关闭全部 109~308ms 退出码 0；`i_render_queue:1` 与 `i_render_queue:16`（夹到 8）软解播放画面正确、正常退出。

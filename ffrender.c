@@ -1,3 +1,4 @@
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -10,11 +11,22 @@
 #include "libavutil/time.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/frame.h"
+#include "libavutil/hwcontext.h"
 #include "libswresample/swresample.h"
 #include "libswscale/swscale.h"
 
 #define DEF_FRAME_RATE 20
 #define DEF_PLAY_SPEED 100
+#define DEF_RENDER_QUEUE_NUM 3
+#define DEF_RENDER_QUEUE_NUM_MAX 8
+
+typedef struct {
+    AVFrame *frame; // holds an av_frame_ref to queued decoded frame
+    int      npkt;
+    int      hw;
+    int      drop;
+    uint64_t gen;
+} RENDER_ITEM;
 
 typedef struct {
     #define FLAG_STRETCH  (1 << 0)
@@ -80,9 +92,24 @@ typedef struct {
     PFN_PLAYER_CB      callback;
     void              *cbctx;
 
-    // last software-rendered frame, kept for redraw after vdev surface resize/lost
+    // last software-rendered frame, kept for redraw after vdev surface resize/lost.
+    // Only cached while paused/completed (paused=1); during playback it is not held
+    // to avoid pinning one extra full-resolution frame.
     pthread_mutex_t    lock;
     AVFrame           *last_frame;
+    int                paused;
+
+    // frame queue + independent render thread: decode thread only enqueues frame refs;
+    // render thread waits for A/V sync due time, draws/submits (and vdev_render presents
+    // synchronously), so the sync sleeps right before the frame is actually displayed.
+    pthread_t          rthread;
+    int                rthread_started;
+    pthread_mutex_t    qlock;
+    pthread_cond_t     qcond;
+    int                qstop;
+    uint64_t           qgen;
+    int                qhead, qtail, qcount, qnum;
+    RENDER_ITEM       *qitems;
 
     // last hard-decoded external frame state (for paused zoom/stretch update without re-upload)
     int                hw_ext_active;
@@ -128,36 +155,6 @@ static void swvol_scaler_run(int16_t *buf, int n, int multiplier)
     } else {
         while (n--) { *buf = (int16_t)(((int32_t)*buf * multiplier) >> 14); buf++; }
     }
-}
-
-void* render_init(void *type, PFN_PLAYER_CB callback, void *cbctx)
-{
-    RENDER *render = (RENDER*)calloc(1, sizeof(RENDER));
-    if (!render) return NULL;
-    render->sws_scale_type  = SWS_FAST_BILINEAR;
-    render->new_speed_value = DEF_PLAY_SPEED;
-    render->frate_num       = 1000;
-    render->frate_den       = 1000 / DEF_FRAME_RATE;
-    render->vdelta          = 0;
-    render->callback        = callback;
-    render->cbctx           = cbctx;
-    render->vol_zerodb      = swvol_scaler_init(render->vol_scaler, SW_VOLUME_MINDB, SW_VOLUME_MAXDB);
-    render->vol_curvol      = render->vol_zerodb;
-    render->vol_curdb       = 0;
-    pthread_mutex_init(&render->lock, NULL);
-    return render;
-}
-
-void render_exit(void *ctx)
-{
-    RENDER *render = (RENDER*)ctx;
-    if (!render) return;
-    if (render->swr_context ) swr_free(&render->swr_context);
-    if (render->sws_context ) sws_freeContext(render->sws_context);
-    if (render->sonic_stream) sonicDestroyStream((sonicStream)render->sonic_stream);
-    if (render->last_frame  ) av_frame_free(&render->last_frame);
-    pthread_mutex_destroy(&render->lock);
-    free(render);
 }
 
 static void render_audio_sonic(RENDER *render, AVFrame *audio, int adev_samprate, int adev_channels, int avsync_delta, int npkt)
@@ -314,7 +311,9 @@ static void render_calc_src_rect(RENDER *render, AVFrame *video, int *pcx, int *
     render_clamp_src_rect(render, video->width, video->height, render_rect_align(video), pcx, pcy, pcw, pch);
 }
 
-static void render_video_sync(RENDER *render, AVFrame *video, int drop)
+// 更新当前帧的时间戳/帧率/音视频偏差，并计算“距离本帧应显示时刻还需等待的毫秒数”。
+// 调用方需持有 render->lock；实际 av_usleep 由调用方在锁外执行。
+static int64_t render_video_clock(RENDER *render, AVFrame *video, int drop)
 {
     int64_t tick_cur   = av_gettime_relative() / 1000;
     int64_t tick_avdiff= (render->apts && render->vpts != video->pts) ? render->apts - video->pts : 0;
@@ -324,8 +323,8 @@ static void render_video_sync(RENDER *render, AVFrame *video, int drop)
         render->frate_num += 1000;
         render->frate_den += video->pts - render->vpts;
     }
-    render->vpts       = video->pts > 0 ? video->pts : 0;
-    render->frame_count= render->frame_count + !drop;
+    render->vpts = video->pts > 0 ? video->pts : 0;
+    // frame_count 为已显示帧数：当前帧应在 tick_start + frame_count * frame_period 时刻显示
     int64_t tick_next  = render->tick_start + (render->frame_count * DEF_PLAY_SPEED * 1000 * render->frate_den) / (render->new_speed_value * render->frate_num);
     int64_t tick_sleep = tick_next - tick_cur;
 
@@ -335,7 +334,32 @@ static void render_video_sync(RENDER *render, AVFrame *video, int drop)
     else if (tick_avdiff <-50 ) render->tick_adjust += 2;
     else if (tick_avdiff <-20 ) render->tick_adjust += 1;
     tick_sleep += render->tick_adjust;
-    if (!drop && tick_sleep > 0) av_usleep(tick_sleep * 1000);
+    if (!drop) render->frame_count++;
+    return (!drop && tick_sleep > 0) ? tick_sleep : 0;
+}
+
+static void render_keep_last_frame(RENDER *render, AVFrame *video)
+{
+    if (!render->last_frame) render->last_frame = av_frame_alloc();
+    if (render->last_frame) {
+        av_frame_unref(render->last_frame);
+        if (av_frame_ref(render->last_frame, video) < 0) av_frame_unref(render->last_frame);
+    }
+}
+
+// 清空/填充 surface 底色（重建 sws 上下文、切换尺寸时用）：ARGB 清零；打包 YUV 4:2:2 填
+// limited-range 黑色(Y=16, U=V=128)，否则清零会呈暗绿色，letterbox 黑边不对。
+static void render_clear_surface(const SURFACE *surface)
+{
+    if (!surface || !surface->data || surface->stride <= 0 || surface->h <= 0) return;
+    if (surface->format == SURFACE_FMT_YUYV422 || surface->format == SURFACE_FMT_UYVY422) {
+        uint32_t black = surface->format == SURFACE_FMT_YUYV422 ? 0x80108010u : 0x10801080u;
+        uint32_t *p = (uint32_t*)surface->data;
+        int n = surface->stride * surface->h / 4;
+        for (int i = 0; i < n; i++) p[i] = black;
+        return;
+    }
+    memset(surface->data, 0, surface->stride * surface->h);
 }
 
 // 软件 sws 路径：把 video 帧画到 vdev surface 0（调用方需持有 render->lock）
@@ -373,10 +397,11 @@ static int render_video_draw_sw(RENDER *render, AVFrame *video)
             }
             dstx = (surface.w - dstw) / 2;
             dsty = (surface.h - dsth) / 2;
+            if ((surface.format == SURFACE_FMT_YUYV422 || surface.format == SURFACE_FMT_UYVY422) && (dstx & 1)) dstx--; // 4:2:2 宏像素对齐
             render->sws_dst_offset = dsty * surface.stride + dstx * (surface.cdepth / 8);
             render->sws_context    = sws_getContext(render->sws_src_width, render->sws_src_height, render->sws_src_pixfmt,
                 dstw, dsth, render->sws_dst_pixfmt, render->sws_scale_type, 0, 0, 0);
-            if (surface.data) memset(surface.data, 0, surface.stride * surface.h);
+            render_clear_surface(&surface);
             render->flags &= ~FLAG_UPDATE;
         }
     }
@@ -418,9 +443,105 @@ static int render_hw_update(RENDER *render)
     return render->callback(render->cbctx, PLAYER_VDEV_POST_SURFACE, &ext, sizeof(ext)) ? 1 : 0;
 }
 
-// 渲染一帧视频。hw=1 时优先走硬解零拷贝路径：把外部解码表面（DXVA2 的 IDirect3DSurface9*）
-// 交给应用/渲染端直接呈现，成功（或 drop）返回 1；不支持或提交失败返回 0，由调用方回退下载路径。
-// hw=0 走软件 sws 路径，有效帧返回 1，无效帧返回 0。
+// 硬解零拷贝路径（调用方需持有 render->lock）：把外部解码表面交给渲染端；提交失败
+// （设备丢失/不支持/待抓拍）时下载为内存帧回退软件 sws 绘制。
+static void render_draw_hw_locked(RENDER *render, AVFrame *video)
+{
+    EXTERNAL_SURFACE ext = {0};
+    render_calc_src_rect(render, video, &ext.src_x, &ext.src_y, &ext.src_w, &ext.src_h);
+    ext.surface = video->data[3];
+    ext.width   = video->width;
+    ext.height  = video->height;
+    ext.stretch = !!(render->flags & FLAG_STRETCH);
+    if (!(render->flags & FLAG_SNAPSHOT) && ext.surface &&
+        render->callback(render->cbctx, PLAYER_VDEV_POST_SURFACE, &ext, sizeof(ext))) {
+        render->hw_ext_active = 1;
+        render->hw_vw = video->width; render->hw_vh = video->height;
+        render->hw_align = render_rect_align(video);
+        return;
+    }
+    AVFrame *sw = av_frame_alloc();
+    if (sw && av_hwframe_transfer_data(sw, video, 0) >= 0) {
+        sw->pts = video->pts;
+        if (render->paused) render_keep_last_frame(render, sw);
+        render_video_draw_sw(render, sw);
+    }
+    if (sw) av_frame_free(&sw);
+}
+
+// 处理一帧：先按音视频时钟等待到本帧显示时刻（锁外 sleep），再绘制/提交并同步呈现。
+// 队列 reset（gen 变化）或退出时丢弃过期帧；drop=1 只更新同步统计不显示。
+static void render_process_frame(RENDER *render, AVFrame *video, int hw, int drop, uint64_t gen, int check_gen)
+{
+    int64_t wait_ms = 0;
+    pthread_mutex_lock(&render->lock);
+    if (check_gen) {
+        pthread_mutex_lock(&render->qlock);
+        int stale = (render->qgen != gen);
+        pthread_mutex_unlock(&render->qlock);
+        if (stale) { pthread_mutex_unlock(&render->lock); return; }
+    }
+    wait_ms = render_video_clock(render, video, drop);
+    pthread_mutex_unlock(&render->lock);
+
+    if (!drop && wait_ms > 0) {
+        while (wait_ms > 0) {
+            int64_t chunk = wait_ms > 10 ? 10 : wait_ms;
+            av_usleep((unsigned)(chunk * 1000));
+            wait_ms -= chunk;
+            pthread_mutex_lock(&render->qlock);
+            int abort = render->qstop || (check_gen && render->qgen != gen);
+            pthread_mutex_unlock(&render->qlock);
+            if (abort) return;
+        }
+    }
+    if (drop) return;
+
+    pthread_mutex_lock(&render->lock);
+    if (check_gen) {
+        pthread_mutex_lock(&render->qlock);
+        int stale = (render->qgen != gen || render->qstop);
+        pthread_mutex_unlock(&render->qlock);
+        if (stale) { pthread_mutex_unlock(&render->lock); return; }
+    }
+    if (hw) {
+        render_draw_hw_locked(render, video);
+    } else {
+        if (render->paused) render_keep_last_frame(render, video);
+        render_video_draw_sw(render, video);
+    }
+    pthread_mutex_unlock(&render->lock);
+}
+
+static void* render_thread_proc(void *param)
+{
+    RENDER *render = (RENDER*)param;
+    AVFrame *cur = av_frame_alloc();
+    if (!cur) return NULL;
+    for (;;) {
+        pthread_mutex_lock(&render->qlock);
+        while (render->qcount <= 0 && !render->qstop) pthread_cond_wait(&render->qcond, &render->qlock);
+        if (render->qstop) { pthread_mutex_unlock(&render->qlock); break; }
+        RENDER_ITEM *slot = &render->qitems[render->qhead];
+        av_frame_move_ref(cur, slot->frame);
+        int hw = slot->hw, drop = slot->drop;
+        uint64_t gen = slot->gen;
+        render->qhead = (render->qhead + 1) % render->qnum;
+        render->qcount--;
+        pthread_cond_broadcast(&render->qcond);
+        pthread_mutex_unlock(&render->qlock);
+
+        render_process_frame(render, cur, hw, drop, gen, 1);
+        av_frame_unref(cur);
+    }
+    av_frame_free(&cur);
+    return NULL;
+}
+
+// 渲染一帧视频：有效帧（或 drop 帧）返回 1，无效帧返回 0。
+// 解码线程只把帧引用入 ffrender 内部队列后立即返回；由独立渲染线程在显示时刻做音视频同步等待，
+// 再绘制/提交并同步调用 vdev_render 呈现（因此同步基准就是实际显示时刻，不再经过 vdev 队列）。
+// hw=1 为硬解零拷贝（提交失败时渲染线程内部下载回退软件绘制）；hw=0 为软件 sws 路径。
 int render_video(void *ctx, AVFrame *video, int npkt, int hw)
 {
     RENDER *render = (RENDER*)ctx;
@@ -428,45 +549,79 @@ int render_video(void *ctx, AVFrame *video, int npkt, int hw)
     if (video->width <= 0 || video->height <= 0 || (!video->data[0] && !video->data[3])) return 0;
     int drop = render->avts_sync_mode >= PLAYER_AVSYNC_MODE_LIVE_SYNC0 && render->video_buf_npkt < npkt;
 
-    if (hw) {
-        if (!drop) {
-            EXTERNAL_SURFACE ext = {0};
-            int ok = 0;
-            pthread_mutex_lock(&render->lock);
-            render_calc_src_rect(render, video, &ext.src_x, &ext.src_y, &ext.src_w, &ext.src_h);
-            ext.surface = video->data[3];
-            ext.width   = video->width;
-            ext.height  = video->height;
-            ext.stretch = !!(render->flags & FLAG_STRETCH);
-            if (ext.surface && render->callback(render->cbctx, PLAYER_VDEV_POST_SURFACE, &ext, sizeof(ext))) {
-                render->hw_ext_active = 1;
-                render->hw_vw = video->width; render->hw_vh = video->height;
-                render->hw_align = render_rect_align(video);
-                ok = 1;
-            }
-            pthread_mutex_unlock(&render->lock);
-            if (!ok) return 0;
-        }
-        render_video_sync(render, video, drop);
+    if (!render->rthread_started) { // 渲染线程创建失败时的同步兜底
+        render_process_frame(render, video, hw, drop, 0, 0);
         return 1;
     }
 
-    if (drop) goto handle_avts_sync;
-
-    pthread_mutex_lock(&render->lock);
-    if (!render->last_frame) render->last_frame = av_frame_alloc();
-    if (render->last_frame) {
-        av_frame_unref(render->last_frame);
-        if (av_frame_ref(render->last_frame, video) < 0) av_frame_unref(render->last_frame);
-    }
-    render_video_draw_sw(render, video);
-    pthread_mutex_unlock(&render->lock);
-
-// 标签后面必须跟一条语句，而这里紧跟的是声明（drop 分支跳过来时这些变量必须先初始化，
-// 所以只能写在这里、不能提到函数开头）⇒ 用一个空语句占位（C23 之前都这么写）
-handle_avts_sync: ;
-    render_video_sync(render, video, drop);
+    pthread_mutex_lock(&render->qlock);
+    while (render->qcount >= render->qnum && !render->qstop) pthread_cond_wait(&render->qcond, &render->qlock);
+    if (render->qstop) { pthread_mutex_unlock(&render->qlock); return 0; }
+    RENDER_ITEM *slot = &render->qitems[render->qtail];
+    if (av_frame_ref(slot->frame, video) < 0) { pthread_mutex_unlock(&render->qlock); return 0; }
+    slot->npkt = npkt;
+    slot->hw   = hw;
+    slot->drop = drop;
+    slot->gen  = render->qgen;
+    render->qtail = (render->qtail + 1) % render->qnum;
+    render->qcount++;
+    pthread_cond_broadcast(&render->qcond);
+    pthread_mutex_unlock(&render->qlock);
     return 1;
+}
+
+void* render_init(void *type, PFN_PLAYER_CB callback, void *cbctx, int queue_num)
+{
+    RENDER *render = (RENDER*)calloc(1, sizeof(RENDER));
+    if (!render) return NULL;
+    int qnum = queue_num > 0 ? queue_num : DEF_RENDER_QUEUE_NUM;
+    if (qnum > DEF_RENDER_QUEUE_NUM_MAX) qnum = DEF_RENDER_QUEUE_NUM_MAX;
+    render->qnum   = qnum;
+    render->qitems = (RENDER_ITEM*)calloc(qnum, sizeof(RENDER_ITEM));
+    if (!render->qitems) { free(render); return NULL; }
+    render->sws_scale_type  = SWS_FAST_BILINEAR;
+    render->new_speed_value = DEF_PLAY_SPEED;
+    render->frate_num       = 1000;
+    render->frate_den       = 1000 / DEF_FRAME_RATE;
+    render->vdelta          = 0;
+    render->callback        = callback;
+    render->cbctx           = cbctx;
+    render->vol_zerodb      = swvol_scaler_init(render->vol_scaler, SW_VOLUME_MINDB, SW_VOLUME_MAXDB);
+    render->vol_curvol      = render->vol_zerodb;
+    render->vol_curdb       = 0;
+    pthread_mutex_init(&render->lock, NULL);
+    pthread_mutex_init(&render->qlock, NULL);
+    pthread_cond_init (&render->qcond, NULL);
+    render->qgen = 1;
+    for (int i = 0; i < render->qnum; i++) render->qitems[i].frame = av_frame_alloc();
+    if (pthread_create(&render->rthread, NULL, render_thread_proc, render) == 0) render->rthread_started = 1;
+    return render;
+}
+
+void render_exit(void *ctx)
+{
+    RENDER *render = (RENDER*)ctx;
+    if (!render) return;
+    if (render->rthread_started) {
+        pthread_mutex_lock(&render->qlock);
+        render->qstop = 1;
+        pthread_cond_broadcast(&render->qcond);
+        pthread_mutex_unlock(&render->qlock);
+        pthread_join(render->rthread, NULL);
+        render->rthread_started = 0;
+    }
+    for (int i = 0; i < render->qnum; i++) {
+        if (render->qitems[i].frame) av_frame_free(&render->qitems[i].frame);
+    }
+    free(render->qitems);
+    pthread_mutex_destroy(&render->qlock);
+    pthread_cond_destroy (&render->qcond);
+    if (render->swr_context ) swr_free(&render->swr_context);
+    if (render->sws_context ) sws_freeContext(render->sws_context);
+    if (render->sonic_stream) sonicDestroyStream((sonicStream)render->sonic_stream);
+    if (render->last_frame  ) av_frame_free(&render->last_frame);
+    pthread_mutex_destroy(&render->lock);
+    free(render);
 }
 
 long render_set(void *ctx, char *key, void *val)
@@ -477,13 +632,37 @@ long render_set(void *ctx, char *key, void *val)
         int n = (intptr_t)val;
         n = n < 300 ? n : 300;
         n = n > 10  ? n : 10;
+        int reset = strcmp(key, "i_reset") == 0;
+        pthread_mutex_lock(&render->lock);
         if ((intptr_t)val != -1) render->new_speed_value = n;
+        if (reset) {
+            // seek/reconnect：丢弃旧位置的排队帧，避免 reset 后渲染线程仍显示旧帧
+            pthread_mutex_lock(&render->qlock);
+            render->qgen++;
+            while (render->qcount > 0) {
+                RENDER_ITEM *slot = &render->qitems[render->qhead];
+                av_frame_unref(slot->frame);
+                render->qhead = (render->qhead + 1) % render->qnum;
+                render->qcount--;
+            }
+            render->qtail = render->qhead;
+            pthread_cond_broadcast(&render->qcond);
+            pthread_mutex_unlock(&render->qlock);
+        }
         render->vpts = render->frame_count = render->tick_start = render->tick_adjust = 0;
-        if (strcmp(key, "i_reset") == 0) render->apts = 0;
-        if (strcmp(key, "i_reset") == 0 && render->sonic_stream) {
+        if (reset) render->apts = 0;
+        pthread_mutex_unlock(&render->lock);
+        if (reset && render->sonic_stream) {
             sonicDestroyStream((sonicStream)render->sonic_stream);
             render->sonic_stream = NULL;
         }
+    }
+    else if (strcmp(key, "i_paused") == 0) {
+        int paused = (intptr_t)val ? 1 : 0;
+        pthread_mutex_lock(&render->lock);
+        render->paused = paused;
+        if (!paused && render->last_frame) av_frame_unref(render->last_frame);
+        pthread_mutex_unlock(&render->lock);
     }
     else if (strcmp(key, "i_frame_delta") == 0) {
         int64_t d = (int64_t)(intptr_t)val;
@@ -593,6 +772,8 @@ void render_dump(void *ctx, char *str, int len, int page)
     DUMP("avts_sync_mode : %d", render->avts_sync_mode);
     DUMP("audio_buf_npkt : %d", render->audio_buf_npkt);
     DUMP("video_buf_npkt : %d", render->video_buf_npkt);
+    DUMP("render_queue   : %d", render->qnum);
+    DUMP("paused         : %d", render->paused);
 
     // speed
     DUMP("cur_speed_type : %d", render->cur_speed_type);

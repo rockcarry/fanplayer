@@ -98,6 +98,7 @@ typedef struct {
     int64_t          read_timelast;
     int64_t          read_timeout;
     int64_t          start_time;
+    int              render_paused; // 已通知 ffrender 的暂停态（暂停/播放完成时缓存 last_frame）
 
     int  a_completed_cnt;
     int  v_completed_cnt;
@@ -227,7 +228,15 @@ static void player_update_status(PLAYER *player, int clear, int set)
 {
     pthread_mutex_lock(&player->status_lock);
     player->status = (player->status & ~clear) | set;
+    uint32_t status = player->status;
     pthread_mutex_unlock(&player->status_lock);
+    // 播放中不缓存全分辨率 last_frame（省内存）；暂停/播放完成时才让渲染端保留当前帧，
+    // 供 zoom/stretch/旋转等重绘使用。
+    int paused = (status & (PS_R_PAUSE|PS_COMPLETED)) ? 1 : 0;
+    if (player->ffrender && player->render_paused != paused) {
+        player->render_paused = paused;
+        render_set(player->ffrender, "i_paused", (void*)(intptr_t)paused);
+    }
 }
 
 static enum AVPixelFormat find_fmt_by_hw_type(const enum AVHWDeviceType type)
@@ -1234,7 +1243,8 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     av_log_set_callback(avlog_callback);
 
     player->status   = PS_A_PAUSE|PS_V_PAUSE|PS_R_PAUSE; // make sure player paused
-    player->ffrender = render_init(NULL, player->callback, player->cbctx);
+    int render_queue = atoi(parse_params(params, "i_render_queue", strval, sizeof(strval)) ? strval : "0");
+    player->ffrender = render_init(NULL, player->callback, player->cbctx, render_queue);
     render_set(player->ffrender, PLAYER_KEY_AVSYNC_MODE, (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_AVSYNC_MODE, strval, sizeof(strval)) ? strval : "0"));
     render_set(player->ffrender, PLAYER_KEY_AUDIO_NPKT , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_AUDIO_NPKT , strval, sizeof(strval)) ? strval : "0"));
     render_set(player->ffrender, PLAYER_KEY_VIDEO_NPKT , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_VIDEO_NPKT , strval, sizeof(strval)) ? strval : "0"));

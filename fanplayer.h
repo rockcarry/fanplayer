@@ -11,10 +11,12 @@ extern "C" {
 
 // note: if ffmepg version changed, this constant may change
 enum { // constant from ffmpeg 4.3.6
-    SURFACE_FMT_BGR32  = 26, // AV_PIX_FMT_BGR32
-    SURFACE_FMT_RGB32  = 28, // AV_PIX_FMT_RGB32
-    SURFACE_FMT_RGB565 = 37, // AV_PIX_FMT_RGB565LE
-    SURFACE_FMT_BGR565 = 41, // AV_PIX_FMT_BGB565LE
+    SURFACE_FMT_YUYV422 = 1,  // AV_PIX_FMT_YUYV422
+    SURFACE_FMT_UYVY422 = 15, // AV_PIX_FMT_UYVY422
+    SURFACE_FMT_BGR32   = 26, // AV_PIX_FMT_BGR32
+    SURFACE_FMT_RGB32   = 28, // AV_PIX_FMT_RGB32
+    SURFACE_FMT_RGB565  = 37, // AV_PIX_FMT_RGB565LE
+    SURFACE_FMT_BGR565  = 41, // AV_PIX_FMT_BGB565LE
 };
 
 typedef struct {
@@ -77,6 +79,7 @@ enum {
 // "i_video_deinterlace: ?\n"   0 - disable, 1 - enable yadif deinterlace
 // "i_speed_type       : ?\n"   0 - speed by resample (pitch changes), 1 - sonic speed without pitch change
 // "i_volume           : ?\n"   software volume in dB, range [-30, +12], default 0
+// "i_render_queue     : ?\n"   video frame queue depth inside ffrender, range [1, 8], default 3
 // "s_hwdec_name       : ???\n" if you want to use hw decoding, please set this hwdec name, example: dxva2
 // "s_url              : ???\n" the url to play, note: url should be using utf-8 encoding
 // "ffp2p_dtoken       : ???\n" p2p 设备凭证（只对 avudponffp2p:// 有意义；也接受 s_dtoken:）
