@@ -27,7 +27,7 @@
 #include <windows.h>
 // hwnd 用 void* 而不是 HWND：非 Windows 平台上没有 HWND 这个类型（那是 windows.h 里的句柄），
 // 而调用点两边共用一段代码，签名必须平台中立 —— HWND 只在 Windows 实现里出现。
-static int open_file_dialog(void *hwnd, char *name, int len)
+static int open_file_dialog_std(void *hwnd, char *name, int len)
 {
     wchar_t file[256] = L"";
     OPENFILENAMEW ofn = {};
@@ -66,6 +66,378 @@ static int open_file_dialog(void *hwnd, char *name, int len)
         }
     }
     return 0;
+}
+
+// ---------- 最近打开的 5 个 URL/文件 ----------
+// 保存到 fanplayer.exe 同目录的 fanplayer_recent.txt（UTF-8，一行一条，新的在前）；
+// exe 目录不可写时退回 %LOCALAPPDATA%\fanplayer\recent.txt。
+#define RECENT_MAX      5
+#define RECENT_ITEM_LEN 512
+
+static wchar_t g_recent_path[MAX_PATH + 128];
+static int     g_recent_path_ready;
+static void   *g_recent_dlg_ctx;
+
+static int recent_get_path_w(wchar_t *path, int cap)
+{
+    if (!g_recent_path_ready) {
+        wchar_t exe[MAX_PATH];
+        DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+        g_recent_path_ready = 1;
+        if (n > 0 && n < MAX_PATH) {
+            wchar_t *p = wcsrchr(exe, L'\\');
+            if (p) {
+                *(p + 1) = 0;
+                if (wcslen(exe) + 32 < (size_t)(sizeof(g_recent_path) / sizeof(g_recent_path[0]))) {
+                    wcscpy(g_recent_path, exe);
+                    wcscat(g_recent_path, L"fanplayer_recent.txt");
+                }
+            }
+        }
+        if (!g_recent_path[0]) wcscpy(g_recent_path, L"fanplayer_recent.txt");
+        // exe 目录可写就直接用；不可写（如 Program Files）退回用户目录
+        {
+            HANDLE h = CreateFileW(g_recent_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+            } else {
+                wchar_t la[512];
+                DWORD ln = GetEnvironmentVariableW(L"LOCALAPPDATA", la, 512);
+                if (!ln || ln >= 512) ln = GetEnvironmentVariableW(L"APPDATA", la, 512);
+                if (ln && ln < 512) {
+                    wchar_t dir[MAX_PATH + 128];
+                    wcscpy(dir, la);
+                    if (wcslen(dir) + 32 < (size_t)(sizeof(dir) / sizeof(dir[0]))) {
+                        wcscat(dir, L"\\fanplayer");
+                        CreateDirectoryW(dir, NULL);
+                        wcscpy(g_recent_path, dir);
+                        wcscat(g_recent_path, L"\\recent.txt");
+                    }
+                }
+            }
+        }
+    }
+    if (!g_recent_path[0]) return -1;
+    if ((int)wcslen(g_recent_path) >= cap) return -1;
+    wcscpy(path, g_recent_path);
+    return 0;
+}
+
+static int recent_load(char items[RECENT_MAX][RECENT_ITEM_LEN])
+{
+    wchar_t path[MAX_PATH + 128];
+    char    raw[RECENT_MAX * RECENT_ITEM_LEN + 8];
+    DWORD   got = 0;
+    char   *p;
+    int     n = 0;
+
+    if (recent_get_path_w(path, MAX_PATH + 128) != 0) return 0;
+    {
+        HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        ReadFile(h, raw, sizeof(raw) - 1, &got, NULL);
+        CloseHandle(h);
+    }
+    raw[got] = 0;
+    p = raw;
+    while (*p && n < RECENT_MAX) {
+        char *e = strchr(p, '\n');
+        int   l  = e ? (int)(e - p) : (int)strlen(p);
+        int   s  = 0;
+        while (l > 0 && (p[l - 1] == '\r' || p[l - 1] == '\n' || p[l - 1] == ' ' || p[l - 1] == '\t')) l--;
+        while (s < l && (p[s] == ' ' || p[s] == '\t')) s++;
+        l -= s;
+        if (l > 0) {
+            if (l > RECENT_ITEM_LEN - 1) l = RECENT_ITEM_LEN - 1;
+            memcpy(items[n], p + s, (size_t)l);
+            items[n][l] = 0;
+            n++;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    return n;
+}
+
+static void recent_save(char items[RECENT_MAX][RECENT_ITEM_LEN], int n)
+{
+    wchar_t path[MAX_PATH + 128];
+    char    buf[RECENT_MAX * RECENT_ITEM_LEN + 32];
+    int     off = 0;
+    int     i;
+
+    if (recent_get_path_w(path, MAX_PATH + 128) != 0) return;
+    for (i = 0; i < n && i < RECENT_MAX; i++) {
+        int r = snprintf(buf + off, sizeof(buf) - (size_t)off, "%s\n", items[i]);
+        if (r <= 0 || off + r >= (int)sizeof(buf)) break;
+        off += r;
+    }
+    {
+        DWORD  wr = 0;
+        HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return;
+        WriteFile(h, buf, (DWORD)off, &wr, NULL);
+        CloseHandle(h);
+    }
+}
+
+static void recent_add(const char *url)
+{
+    char items[RECENT_MAX][RECENT_ITEM_LEN];
+    char cur[RECENT_ITEM_LEN];
+    int  n, i, j;
+
+    if (!url || !url[0]) return;
+    snprintf(cur, sizeof(cur), "%s", url);
+    for (i = 0; cur[i]; i++) if (cur[i] == '\r' || cur[i] == '\n') cur[i] = 0;
+    if (!cur[0]) return;
+
+    n = recent_load(items);
+    j = -1;
+    for (i = 0; i < n; i++) {
+        if (_stricmp(items[i], cur) == 0) { j = i; break; }
+    }
+    if (j < 0) {
+        if (n < RECENT_MAX) n++;
+        j = n - 1;
+    }
+    for (i = j; i > 0; i--) memcpy(items[i], items[i - 1], RECENT_ITEM_LEN);
+    snprintf(items[0], RECENT_ITEM_LEN, "%s", cur);
+    recent_save(items, n);
+}
+
+// ---------- Windows 打开对话框：显示最近 5 个文件/URL，可输入 URL 或点 Browse 用系统对话框 ----------
+#define RECENT_ID_LIST   1001
+#define RECENT_ID_EDIT   1002
+#define RECENT_ID_OPEN   1003
+#define RECENT_ID_BROWSE 1004
+#define RECENT_ID_CANCEL 1005
+
+typedef struct {
+    HWND  hwnd, list, edit, open, browse, cancel;
+    HFONT font;
+    int   dpi;
+    int   nitems;
+    int   done;      // 0 运行中，1 确定，-1 取消
+    char  result[RECENT_ITEM_LEN];
+    char  items[RECENT_MAX][RECENT_ITEM_LEN];
+} RECENT_DLG;
+
+// 按系统 DPI 把 96dpi 下的设计尺寸换算成像素，避免高 DPI 下文字被控件裁切
+static int dlg_px(int dpi, int v)
+{
+    return MulDiv(v, dpi > 0 ? dpi : 96, 96);
+}
+
+static void wide_to_u8(const wchar_t *w, char *s, int scap)
+{
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s, scap, NULL, NULL);
+}
+
+static LRESULT CALLBACK recent_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    RECENT_DLG *d = (RECENT_DLG*)g_recent_dlg_ctx;
+    switch (msg) {
+    case WM_CREATE: {
+        HINSTANCE hi = (HINSTANCE)GetModuleHandleW(NULL);
+        int dpi, i;
+        if (!d) return -1;
+        d->hwnd = hwnd;
+        dpi = d->dpi > 0 ? d->dpi : 96;
+        d->font = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                              DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        {
+            HWND st = CreateWindowExW(0, L"STATIC", L"Recent files / URLs:", WS_CHILD | WS_VISIBLE,
+                                      dlg_px(dpi, 12), dlg_px(dpi, 8), dlg_px(dpi, 300), dlg_px(dpi, 22),
+                                      hwnd, NULL, hi, NULL);
+            if (d->font && st) SendMessageW(st, WM_SETFONT, (WPARAM)d->font, TRUE);
+        }
+        d->list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", NULL,
+                                  WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                                  dlg_px(dpi, 12), dlg_px(dpi, 32), dlg_px(dpi, 536), dlg_px(dpi, 160),
+                                  hwnd, (HMENU)(INT_PTR)RECENT_ID_LIST, hi, NULL);
+        if (d->font && d->list) SendMessageW(d->list, WM_SETFONT, (WPARAM)d->font, TRUE);
+        {
+            HWND st = CreateWindowExW(0, L"STATIC", L"URL or file path:", WS_CHILD | WS_VISIBLE,
+                                      dlg_px(dpi, 12), dlg_px(dpi, 198), dlg_px(dpi, 300), dlg_px(dpi, 22),
+                                      hwnd, NULL, hi, NULL);
+            if (d->font && st) SendMessageW(st, WM_SETFONT, (WPARAM)d->font, TRUE);
+        }
+        d->edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                  dlg_px(dpi, 12), dlg_px(dpi, 222), dlg_px(dpi, 536), dlg_px(dpi, 26),
+                                  hwnd, (HMENU)(INT_PTR)RECENT_ID_EDIT, hi, NULL);
+        if (d->font && d->edit) SendMessageW(d->edit, WM_SETFONT, (WPARAM)d->font, TRUE);
+        d->open = CreateWindowExW(0, L"BUTTON", L"Open",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                  dlg_px(dpi, 310), dlg_px(dpi, 258), dlg_px(dpi, 70), dlg_px(dpi, 28),
+                                  hwnd, (HMENU)(INT_PTR)RECENT_ID_OPEN, hi, NULL);
+        d->browse = CreateWindowExW(0, L"BUTTON", L"Browse...",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                    dlg_px(dpi, 386), dlg_px(dpi, 258), dlg_px(dpi, 84), dlg_px(dpi, 28),
+                                    hwnd, (HMENU)(INT_PTR)RECENT_ID_BROWSE, hi, NULL);
+        d->cancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                    dlg_px(dpi, 476), dlg_px(dpi, 258), dlg_px(dpi, 72), dlg_px(dpi, 28),
+                                    hwnd, (HMENU)(INT_PTR)RECENT_ID_CANCEL, hi, NULL);
+        if (d->font) {
+            if (d->open)   SendMessageW(d->open,   WM_SETFONT, (WPARAM)d->font, TRUE);
+            if (d->browse) SendMessageW(d->browse, WM_SETFONT, (WPARAM)d->font, TRUE);
+            if (d->cancel) SendMessageW(d->cancel, WM_SETFONT, (WPARAM)d->font, TRUE);
+        }
+        for (i = 0; i < d->nitems && d->list; i++) {
+            wchar_t wbuf[RECENT_ITEM_LEN];
+            if (MultiByteToWideChar(CP_UTF8, 0, d->items[i], -1, wbuf, RECENT_ITEM_LEN) > 0)
+                SendMessageW(d->list, LB_ADDSTRING, 0, (LPARAM)wbuf);
+        }
+        if (d->list) SendMessageW(d->list, LB_SETCURSEL, 0, 0);
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        int code = HIWORD(wp);
+        if (!d) return 0;
+        if (id == RECENT_ID_OPEN || id == IDOK) {
+            wchar_t wbuf[RECENT_ITEM_LEN];
+            wbuf[0] = 0;
+            if (d->edit) GetWindowTextW(d->edit, wbuf, RECENT_ITEM_LEN);
+            if (wbuf[0]) {
+                wide_to_u8(wbuf, d->result, (int)sizeof(d->result));
+            } else if (d->list) {
+                int sel = (int)SendMessageW(d->list, LB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < d->nitems)
+                    snprintf(d->result, sizeof(d->result), "%s", d->items[sel]);
+            }
+            if (d->result[0]) d->done = 1;
+        } else if (id == RECENT_ID_BROWSE) {
+            char buf[RECENT_ITEM_LEN];
+            if (open_file_dialog_std(hwnd, buf, sizeof(buf)) == 0 && buf[0]) {
+                snprintf(d->result, sizeof(d->result), "%s", buf);
+                d->done = 1;
+            }
+        } else if (id == RECENT_ID_CANCEL || id == IDCANCEL) {
+            d->done = -1;
+        } else if (id == RECENT_ID_LIST && code == LBN_SELCHANGE) {
+            int sel = (int)SendMessageW(d->list, LB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < d->nitems && d->edit) {
+                wchar_t wbuf[RECENT_ITEM_LEN];
+                if (MultiByteToWideChar(CP_UTF8, 0, d->items[sel], -1, wbuf, RECENT_ITEM_LEN) > 0)
+                    SetWindowTextW(d->edit, wbuf);
+            }
+        } else if (id == RECENT_ID_LIST && code == LBN_DBLCLK) {
+            int sel = (int)SendMessageW(d->list, LB_GETCURSEL, 0, 0);
+            if (sel >= 0 && sel < d->nitems) {
+                snprintf(d->result, sizeof(d->result), "%s", d->items[sel]);
+                d->done = 1;
+            }
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        if (d) d->done = -1;
+        return 0;
+    case WM_DESTROY:
+        if (d && d->font) { DeleteObject(d->font); d->font = NULL; }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int open_file_dialog(void *owner, char *name, int len)
+{
+    static int    cls_ready;
+    RECENT_DLG    dlg;
+    DWORD         style   = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    DWORD         exstyle = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    RECT          rc;
+    int           w, h, x, y;
+
+    memset(&dlg, 0, sizeof(dlg));
+    dlg.nitems = recent_load(dlg.items);
+    {
+        HDC sdc = GetDC(NULL);
+        dlg.dpi = sdc ? GetDeviceCaps(sdc, LOGPIXELSX) : 96;
+        if (sdc) ReleaseDC(NULL, sdc);
+        if (dlg.dpi <= 0) dlg.dpi = 96;
+    }
+    if (!cls_ready) {
+        WNDCLASSEXW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize        = sizeof(wc);
+        wc.lpfnWndProc   = recent_dlg_proc;
+        wc.hInstance     = GetModuleHandleW(NULL);
+        wc.hCursor       = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"FanplayerOpenDlg";
+        if (!RegisterClassExW(&wc)) return open_file_dialog_std(owner, name, len);
+        cls_ready = 1;
+    }
+    rc.left = 0; rc.top = 0;
+    rc.right  = dlg_px(dlg.dpi, 560);
+    rc.bottom = dlg_px(dlg.dpi, 298);
+    AdjustWindowRectEx(&rc, style, FALSE, exstyle);
+    w = rc.right - rc.left;
+    h = rc.bottom - rc.top;
+    if (owner && IsWindow((HWND)owner)) {
+        RECT orc;
+        GetWindowRect((HWND)owner, &orc);
+        x = orc.left + ((orc.right - orc.left) - w) / 2;
+        y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+    } else {
+        x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+        y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    }
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+
+    g_recent_dlg_ctx = &dlg;
+    dlg.hwnd = CreateWindowExW(exstyle, L"FanplayerOpenDlg", L"Open File", style,
+                               x, y, w, h, (HWND)owner, NULL, GetModuleHandleW(NULL), NULL);
+    if (!dlg.hwnd) {
+        g_recent_dlg_ctx = NULL;
+        return open_file_dialog_std(owner, name, len);
+    }
+    if (owner) EnableWindow((HWND)owner, FALSE);
+    ShowWindow(dlg.hwnd, SW_SHOW);
+    UpdateWindow(dlg.hwnd);
+    SetForegroundWindow(dlg.hwnd);
+    SetFocus(dlg.edit ? dlg.edit : dlg.hwnd);
+
+    while (!dlg.done) {
+        MSG  msg;
+        BOOL r = GetMessageW(&msg, NULL, 0, 0);
+        if (r <= 0) {
+            if (r == 0) PostQuitMessage((int)msg.wParam);
+            dlg.done = -1;
+            break;
+        }
+        if (msg.message == WM_KEYDOWN) {
+            if (msg.wParam == VK_ESCAPE) { dlg.done = -1; continue; }
+            if (msg.wParam == VK_RETURN) {
+                SendMessageW(dlg.hwnd, WM_COMMAND, MAKEWPARAM(RECENT_ID_OPEN, BN_CLICKED), 0);
+                continue;
+            }
+        }
+        if (!IsDialogMessageW(dlg.hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    DestroyWindow(dlg.hwnd);
+    g_recent_dlg_ctx = NULL;
+    if (owner) {
+        EnableWindow((HWND)owner, TRUE);
+        SetForegroundWindow((HWND)owner);
+    }
+    if (dlg.done == 1 && dlg.result[0]) {
+        snprintf(name, (size_t)len, "%s", dlg.result);
+        return 0;
+    }
+    return -1;
 }
 
 static int ui_now_ms(void)
@@ -2404,6 +2776,9 @@ static long my_player_cb(void *cbctx, int msg, void *buf, int len)
             app->dirty_top = 1;
             app->dirty_bottom = 1;
             app->last_active_ms = ui_now_ms();
+#ifdef WIN32
+            recent_add((const char*)(intptr_t)player_get(app->player, PLAYER_KEY_URL, NULL));
+#endif
 #endif
             player_set(app->player, PLAYER_KEY_STATE, (void*)1);
         }
