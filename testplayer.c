@@ -867,27 +867,29 @@ static void icon_pause(BMP *b, int x, int y, int sz, uint32_t c)
 
 static void icon_prev(BMP *b, int x, int y, int sz, uint32_t c)
 {
+    // 单步后退：◁|（竖条在三角形右侧，高度与三角形底边一致）
+    int bw = sz / 5; if (bw < 2) bw = 2;
+    int gap = sz / 10; if (gap < 1) gap = 1;
+    int triw = sz - bw - gap; if (triw < 1) triw = 1;
+    for (int i = 0; i < triw; i++) {
+        int off = (sz / 2) * (triw - 1 - i) / triw;
+        fill_rect(b, x + i, y + off, 1, sz - 2 * off, c);
+    }
+    fill_rect(b, x + triw + gap, y, bw, sz, c);
+}
+
+static void icon_next(BMP *b, int x, int y, int sz, uint32_t c)
+{
+    // 单步前进：|▷（竖条在三角形左侧，高度与三角形底边一致）
     int bw = sz / 5; if (bw < 2) bw = 2;
     int gap = sz / 10; if (gap < 1) gap = 1;
     int triw = sz - bw - gap; if (triw < 1) triw = 1;
     fill_rect(b, x, y, bw, sz, c);
     int ox = x + bw + gap;
     for (int i = 0; i < triw; i++) {
-        int off = (sz / 2) * (triw - 1 - i) / triw;
+        int off = (sz / 2) * i / triw;
         fill_rect(b, ox + i, y + off, 1, sz - 2 * off, c);
     }
-}
-
-static void icon_next(BMP *b, int x, int y, int sz, uint32_t c)
-{
-    int bw = sz / 5; if (bw < 2) bw = 2;
-    int gap = sz / 10; if (gap < 1) gap = 1;
-    int triw = sz - bw - gap; if (triw < 1) triw = 1;
-    for (int i = 0; i < triw; i++) {
-        int off = (sz / 2) * i / triw;
-        fill_rect(b, x + i, y + off, 1, sz - 2 * off, c);
-    }
-    fill_rect(b, x + triw + gap, y, bw, sz, c);
 }
 
 static void icon_minus(BMP *b, int x, int y, int sz, uint32_t c)
@@ -1682,12 +1684,15 @@ static void remote_enter(MYAPP *app)
         int cx, cy;
         remote_cursor_center(app, &cx, &cy);
         SetCursorPos(cx, cy);
-        if (!app->remote_cursor_hidden) {
-            vdev_set(app->vdev, VDEV_KEY_CURSOR_HIDE, (void*)(intptr_t)1);
-            app->remote_cursor_hidden = 1;
-        }
     }
-#else
+#endif
+    if (app->vdev && !app->remote_cursor_hidden) {
+        if (vdev_set(app->vdev, VDEV_KEY_CURSOR_HIDE, (void*)(intptr_t)1) == 0)
+            app->remote_cursor_hidden = 1;
+    }
+#if !defined(WIN32)
+    // 非 Windows：libhw 抓取并隐藏光标后把相对位移累加进 idev->curr_mouse_x/y，
+    // 这里记录初值，remote_poll 按差值把相对位移发给远端
     if (app->idev) {
         IDEV *idev = (IDEV*)app->idev;
         app->remote_last_mx = idev->curr_mouse_x;
@@ -1710,12 +1715,11 @@ static void remote_leave(MYAPP *app)
     app->remote_ctrl_suppress = 0;
     app->remote_l_suppress = 0;
     app->pressed_btn = BTN_NONE;
-#ifdef WIN32
     if (app->remote_cursor_hidden) {
+        // Windows: 恢复光标；非 Windows: libhw 解除指针抓取、恢复本机光标并把 idev 归位到当前指针位置
         vdev_set(app->vdev, VDEV_KEY_CURSOR_HIDE, (void*)0);
         app->remote_cursor_hidden = 0;
     }
-#endif
     printf("remote control: off\n");
     fflush(stdout);
     app->dirty_top = 1;
