@@ -13,7 +13,7 @@ pkgconfig_DATA = fanplayer.pc
 bin_PROGRAMS      = fanplayer
 fanplayer_SOURCES = testplayer.c
 fanplayer_LDADD   = $(top_builddir)/libfanplayer.la
-EXTRA_DIST        = res/player.ico fanplayer.rc
+EXTRA_DIST        = res/player.ico fanplayer.rc README.md
 
 if WIN32
 # 程序图标资源（libhw vdev-win32.c 里按资源 ID 1 加载）；windres 生成 coff 目标文件后链入 exe
