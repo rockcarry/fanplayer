@@ -155,17 +155,18 @@ v1 有而 v2 缺失的功能清单（本次调研结论）：
 
 v1 参考：`ffrdpdemuxer` 的 ctrl 通道，测试程序 `ctrl+L` 进入 livedesk，通过 `PARAM_FFRDP_SENDDATA` 发鼠标（dx/dy/btns/wheel）与键盘（key/scancode/flags）事件。
 
-v2 现状：`ffrdpsrc` 的 TLV 已定义 `type=3 ctrl`（目前仅 `FFRDPAV_CTRL_KEYREQ=1` 客户端→服务端请求 IDR）；`avudpsrc` 仅收流；无对外控制发送接口，无 livedesk 交互模式。
+v2 现状（已实现）：
 
-规划：
+- 传输/API：`ffrdpsrc_send_ctrl()`、`avudpsrc_send_ctrl()`（avudp 走 `STREAM_META`）统一由 `player_set(PLAYER_KEY_REMOTE_CTRL, &PLAYER_REMOTE_CTRL)` 分发。载荷：`[2, int8 dx, int8 dy, u8 btns, int8 wheel]` 鼠标（btns: bit0 左 / bit1 右 / bit2 中，wheel 以 ±120 为 1 格）、`[3, u8 vk, u8 scancode, u8 flags1, u8 flags2]` 键盘（flags1: bit0 扩展键 / bit7 抬起）。服务端 ipcam-app 由 `srvinput.c` 注入本地输入（`i_input` 开关）。
+- 交互（testplayer）：仅 `ffrdp://`/`ffrdponffp2p://`/`avudp://`/`avudponffp2p://` 流可用。本地 `Ctrl+L` 进入：隐藏本地光标（`VDEV_KEY_CURSOR_HIDE`）并钉在窗口客户区中心，主循环每 20ms 取相对位移（2/3 灵敏度，单次夹 ±127）发送鼠标移动；键盘（含抬起）、左右中键、滚轮全部转发远端。进入期间 overlay 只显示顶部一条小写“remote control”模式提示条（不区分 ffrdp/avudp，紧凑绘制），底栏、状态点、信息文本、窗口按钮全部隐藏；整个窗口的鼠标/滚轮都转发远端。
+- 退出机制：远程模式内使用本地专有组合键 `Ctrl+Alt+Q` 退出（Q 不转发；已转发给远端的 Ctrl/Alt 先释放），退出后恢复本地光标与完整 UI。`Ctrl+L` 在远程模式内原样转发给远端，不再作为退出键（避免与远端浏览器地址栏 / 远程 Linux 锁屏冲突）。窗口失去焦点时自动释放修饰键与鼠标键、停止光标轮询，重获焦点后恢复；播放结束、切换到非远程流、关闭窗口也会自动退出。进入时的 `Ctrl`/`L` 按下不转发给远端，对应抬起也不同步。当前没有服务端→客户端“请求退出/踢出”协议，退出完全由本地热键或焦点/播放生命周期触发。
+
+规划（后续可增强）：
 
 1. 协议/传输：
-   - ffrdp：在 ctrl TLV 上扩展输入事件命令（鼠标移动/按键/滚轮、键盘按下/抬起、心跳/状态等），保持单 TLV 帧；`ffrdpsrc` 增加发送 ctrl 帧接口（如 `ffrdpsrc_send_ctrl()`）；注意连接状态与重连后的恢复。
-   - avudp：需设计控制通路（UDP 无连接/不可靠，需考虑反向通道、序号/去重/重传或改为可靠承载）；确定后同步协议定义。
-2. fanplayer 公共 API：
-   - 新增控制发送接口（key 或独立函数，如 `PLAYER_KEY_SEND_CTRL` / `player_send_ctrl(ctx, cmd, data, len)`），由应用（testplayer）在 livedesk 模式下调用；
-   - 服务端（ipcam-app：ffrdpsrv/avudp 等）需要配套实现控制命令到设备输入/PTZ 等动作的落地，属跨仓库配套工作。
-3. UI（第三轮）：livedesk 模式（隐藏本地光标、采集鼠标相对移动/按键/滚轮与键盘事件、退出按键、状态提示）。
+   - ffrdp/avudp 控制通路已具备基础收发；后续可补心跳/状态、重连后的按键状态恢复。
+2. fanplayer 公共 API：控制发送接口已通过 `PLAYER_KEY_REMOTE_CTRL` 落地；服务端输入注入已落地，PTZ 等动作可按同样通路扩展。
+3. UI：当前模式提示条可扩展为可配置热键/灵敏度；如需服务端感知“客户端已退出”，要新增控制命令（如 ctrl TLV 的 RELEASE/LEAVE）并在服务端释放已注入的按键状态。
 4. 安全：鉴权（dtoken）、输入合法性、防误触/权限控制。
 
 ## 3. 第三方代码与许可（libsonic）

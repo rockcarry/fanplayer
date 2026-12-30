@@ -97,6 +97,12 @@ static int ui_now_ms(void)
 #ifndef VK_MENU
 #define VK_MENU       0x12
 #endif
+#ifndef VK_LMENU
+#define VK_LMENU      0xA4
+#define VK_RMENU      0xA5
+#define VK_LCONTROL   0xA2
+#define VK_RCONTROL   0xA3
+#endif
 #ifndef VK_UP
 #define VK_UP         0x26
 #endif
@@ -199,7 +205,8 @@ typedef struct {
     float ui_scale;
     int   win_w, win_h, dpi;
     int   layout_dirty;
-    int   bars_shown;       // 1: top/bottom overlay surfaces allocated & visible
+    int   bars_shown;       // 1: top overlay surface allocated & visible
+    int   bottom_shown;     // 1: bottom overlay surface allocated & visible (hidden in remote mode)
     int   sel_shown;        // 1: full window selection mask surface allocated & visible
     int   dirty_top, dirty_bottom, dirty_sel;
     int   need_redraw;      // vdev surface resized/paint -> redraw last video frame
@@ -228,13 +235,13 @@ typedef struct {
 
     // live stream / remote control (livedesk)
     int   live;                 // 1 = 直播流（rtsp/rtmp/ffrdp/avudp），不支持暂停
-    int   remote_mode;          // 1 = 远程控制模式（Ctrl+L 切换）
+    int   remote_mode;          // 1 = 远程控制模式（本地 Ctrl+L 进入，本地 Ctrl+Alt+Q 退出）
     int   remote_kind;          // 0 无 / 1 ffrdp / 2 avudp
     int   remote_btns;          // 已按下的键（协议位图：bit0 左 / bit1 右 / bit2 中）
     int   remote_ctrl_down;     // 本地 Ctrl 状态（退出组合键检测）
-    int   remote_l_down;        // 本地 L 状态
-    int   remote_l_suppress;    // 进入模式时正按住 L：先等 L 抬起，避免连发/回车误退出
-    int   remote_block_l;       // 退出组合键后 L 还没抬起，屏蔽本地 Ctrl+L 重入
+    int   remote_alt_down;      // 本地 Alt 状态（退出组合键检测）
+    int   remote_ctrl_suppress; // 进入模式时按住的 Ctrl 未转发：抬起时也不同步给远端
+    int   remote_l_suppress;    // 进入模式时正按住 L：先等 L 抬起，避免把抬起/连发发给远端
     int   remote_timer_ms;      // 上次 20ms 鼠标轮询时刻
     int   remote_cursor_hidden; // 已隐藏光标
     int   remote_inactive;      // 远程模式中窗口失焦（已发释放）
@@ -988,27 +995,39 @@ static void set_surface_hidden(MYAPP *app, int idx)
     vdev_set(app->vdev, key, "pixfmt:argb,parent:-1,sw:0,sh:0,sx:0,sy:0,letterbox:0");
 }
 
-static void apply_bar_surfaces(MYAPP *app, int show)
+static void apply_top_surface(MYAPP *app, int show)
 {
-    char key[32], val[192];
-    UILAYOUT *L = &app->L;
+    char key[] = "s_surface_params1";
     if (show) {
-        snprintf(key, sizeof(key), "s_surface_params%d", 1);
+        char val[192];
+        // 远程控制模式：顶栏只显示一个小的模式提示条，高度压缩
+        int h = app->remote_mode ? scl(app->ui_scale, 22) : app->L.top_h;
         snprintf(val, sizeof(val), "pixfmt:argb,parent:-1,sw:%d,sh:%d,sx:0,sy:0,letterbox:1,blend:1",
-                 app->win_w, L->top_h);
-        vdev_set(app->vdev, key, val);
-        snprintf(key, sizeof(key), "s_surface_params%d", 2);
-        snprintf(val, sizeof(val), "pixfmt:argb,parent:-1,sw:%d,sh:%d,sx:0,sy:-0.0000000000001,letterbox:1,blend:1",
-                 app->win_w, L->bottom_h);
+                 app->win_w, h);
         vdev_set(app->vdev, key, val);
         app->bars_shown = 1;
         app->dirty_top = 1;
-        app->dirty_bottom = 1;
     } else {
         set_surface_hidden(app, 1);
-        set_surface_hidden(app, 2);
         app->bars_shown = 0;
         app->dirty_top = 0;
+    }
+}
+
+static void apply_bottom_surface(MYAPP *app, int show)
+{
+    char key[] = "s_surface_params2";
+    UILAYOUT *L = &app->L;
+    if (show) {
+        char val[192];
+        snprintf(val, sizeof(val), "pixfmt:argb,parent:-1,sw:%d,sh:%d,sx:0,sy:-0.0000000000001,letterbox:1,blend:1",
+                 app->win_w, L->bottom_h);
+        vdev_set(app->vdev, key, val);
+        app->bottom_shown = 1;
+        app->dirty_bottom = 1;
+    } else {
+        set_surface_hidden(app, 2);
+        app->bottom_shown = 0;
         app->dirty_bottom = 0;
         app->hover_id = BTN_NONE;
     }
@@ -1141,12 +1160,15 @@ static void player_toggle_pause(MYAPP *app)
     app->last_active_ms = ui_now_ms();
 }
 
-/* ---------------- 远程控制（livedesk，与 v1.9 行为一致） ----------------
+/* ---------------- 远程控制（livedesk） ----------------
  * 只在 ffrdp / avudp（含 p2p）播放时可用：
- *   Ctrl+L 进入：隐藏光标、把光标钉在窗口中心，按相对位移（2/3 灵敏度）发鼠标移动；
- *                键盘（含抬起）、左右中键、滚轮全部转发给远端；
- *   Ctrl+L 再按一次退出：先把仍按住的键/鼠标释放，再恢复光标。
- * 窗口失焦时自动停止轮询并释放修饰键/鼠标键，重获焦点后恢复。 */
+ *   Ctrl+L 进入（本地热键，不发给远端）：隐藏本地光标、把光标钉在窗口客户区中心，
+ *          按相对位移（2/3 灵敏度）发鼠标移动；键盘（含抬起）、左右中键、滚轮全部转发给远端；
+ *   Ctrl+Alt+Q 退出（本地专有组合键，Q 不发给远端）：先把仍按住的修饰键/鼠标键释放，
+ *          再恢复本地光标与 overlay UI；Ctrl+L 在远程模式内原样转发给远端。
+ *   overlay 仅保留顶部一条模式提示条，底栏与所有按钮隐藏，整个窗口的鼠标/滚轮都转发远端。
+ * 窗口失焦时自动停止轮询并释放修饰键/鼠标键，重获焦点后恢复；
+ * 播放结束/切换到非远程流/关闭窗口也会自动退出。 */
 static int remote_stream_kind(const char *url)
 {
     if (!url) return 0;
@@ -1249,7 +1271,7 @@ static void remote_release_all(MYAPP *app)
         remote_send_mouse(app, 0, 0, 0, 0);
     }
     app->remote_ctrl_down = 0;
-    app->remote_l_down = 0;
+    app->remote_alt_down  = 0;
 }
 
 static void remote_enter(MYAPP *app)
@@ -1266,10 +1288,13 @@ static void remote_enter(MYAPP *app)
     app->remote_btns = 0;
     app->remote_inactive = 0;
     app->remote_timer_ms = ui_now_ms() - 20;
-    // 进入时 Ctrl 可能仍按住（Ctrl+L）；等 L 抬起后才允许再次用 Ctrl+L 退出
-    app->remote_ctrl_down  = (app->idev && idev_getkey(app->idev, VK_CONTROL)) ? 1 : 0;
-    app->remote_l_down     = 0;
-    app->remote_l_suppress = 1;
+    // 进入时 Ctrl 仍按住（Ctrl+L）：该 Ctrl 按下没有转发给远端，等它抬起时也不同步。
+    // Alt 不沿用 idev 的历史状态（失焦等情况下可能是残留值），按本次进入后真实按键事件跟踪，
+    // 避免误触发 Ctrl+Alt+Q 退出。
+    app->remote_ctrl_down     = (app->idev && idev_getkey(app->idev, VK_CONTROL)) ? 1 : 0;
+    app->remote_alt_down      = 0;
+    app->remote_ctrl_suppress = app->remote_ctrl_down;
+    app->remote_l_suppress    = 1;
     app->zoom_armed = 0;
 #ifdef WIN32
     {
@@ -1287,7 +1312,7 @@ static void remote_enter(MYAPP *app)
         app->remote_last_my = app->idev->curr_mouse_y;
     }
 #endif
-    printf("remote control: on (%s)  [Ctrl+L to exit]\n", kind == 2 ? "avudp" : "ffrdp");
+    printf("remote control: on (%s)  [Ctrl+Alt+Q to exit]\n", kind == 2 ? "avudp" : "ffrdp");
     fflush(stdout);
     app->dirty_top = 1;
     app->dirty_bottom = 1;
@@ -1300,6 +1325,7 @@ static void remote_leave(MYAPP *app)
     remote_release_all(app);
     app->remote_mode = 0;
     app->remote_inactive = 0;
+    app->remote_ctrl_suppress = 0;
     app->remote_l_suppress = 0;
 #ifdef WIN32
     if (app->remote_cursor_hidden) {
@@ -1320,28 +1346,44 @@ static void remote_toggle(MYAPP *app)
     else remote_enter(app);
 }
 
-// 远程模式下的本地键盘事件（按下/抬起都要转发）
+static int remote_vk_is_ctrl(int vk)
+{
+    return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL;
+}
+
+static int remote_vk_is_alt(int vk)
+{
+    return vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU;
+}
+
+// 远程模式下的本地键盘事件（按下/抬起都要转发；本地退出组合键 Ctrl+Alt+Q 除外）
 static void remote_key_event(MYAPP *app, int vk, int press)
 {
     if (!app->remote_mode) return;
 
-    if (vk == 'L') {
-        if (app->remote_l_suppress) {
-            // 进入模式那次的 L 仍按着：等它抬起之前不参与退出组合，也不转发连发
+    if (vk == 'L' && app->remote_l_suppress) {
+        // 进入模式那次的 L 仍按着：等它抬起之前不转发连发/抬起
+        if (!press) app->remote_l_suppress = 0;
+        return;
+    }
+    if (remote_vk_is_ctrl(vk)) {
+        if (app->remote_ctrl_suppress) {
+            // 进入模式时按住的 Ctrl 未发给远端，抬起也不同步
             if (!press) {
-                app->remote_l_suppress = 0;
-                app->remote_l_down = 0;
+                app->remote_ctrl_suppress = 0;
+                app->remote_ctrl_down = 0;
             }
             return;
         }
-        app->remote_l_down = press ? 1 : 0;
-    } else if (vk == VK_CONTROL) {
         app->remote_ctrl_down = press ? 1 : 0;
+    } else if (remote_vk_is_alt(vk)) {
+        app->remote_alt_down = press ? 1 : 0;
     }
 
-    if (app->remote_ctrl_down && app->remote_l_down) {
+    // 本地退出组合键：Ctrl+Alt+Q 的 Q 只在按下且两个修饰键都按住时触发，且不发给远端；
+    // 已发给远端的 Ctrl/Alt 由 remote_leave -> remote_release_all 补发抬起。
+    if (vk == 'Q' && press && app->remote_ctrl_down && app->remote_alt_down) {
         remote_leave(app);
-        app->remote_block_l = 1; // 等本地 L 抬起后才允许再次 Ctrl+L 进入
         return;
     }
     remote_send_key(app, vk, press);
@@ -1652,6 +1694,29 @@ static void draw_top(MYAPP *app)
     BMP *bmp = vdev_lock(app->vdev, 1);
     if (!bmp || !bmp->pdata) { if (bmp) vdev_unlock(app->vdev, 1); return; }
 
+    // 远程控制模式：overlay 只保留当前处于远程控制模式的提示条，不画其它按钮/信息
+    if (app->remote_mode) {
+        int th = text_h(s);
+        int bh = bmp->height;
+        fill_rect(bmp, 0, 0, bmp->width, bh, 0x00000000u); // 其余区域全透明
+        const char *rbuf = "remote control";
+        int rw = text_w(rbuf, s);
+        int pad_x = scl(s, 6);
+        int pw = rw + pad_x * 2;
+        int ph = th + scl(s, 2);
+        if (ph > bh) ph = bh;
+        if (pw > bmp->width) pw = bmp->width;
+        int px = (bmp->width - pw) / 2;
+        if (px < 0) px = 0;
+        int py = 0; // 贴窗口/屏幕最上沿，不留空白
+        int tx = (bmp->width - rw) / 2;
+        if (tx < 0) tx = 0;
+        fill_rect(bmp, px, py, pw, ph, 0xE6FFC107u);
+        draw_text(bmp, tx, py + (ph - th) / 2, s, 0xFF14181Fu, rbuf);
+        vdev_unlock(app->vdev, 1);
+        return;
+    }
+
     fill_rect(bmp, 0, 0, bmp->width, bmp->height, COL_BAR_BG);
     fill_rect(bmp, 0, bmp->height - scl(s, 2), bmp->width, scl(s, 2), COL_BAR_LINE);
 
@@ -1671,21 +1736,6 @@ static void draw_top(MYAPP *app)
     int ty = (bmp->height - text_h(s)) / 2;
     draw_text(bmp, tx, ty, s, COL_TEXT, status);
     int x_after = tx + text_w(status, s) + scl(s, 14);
-
-    // remote control mode badge: 明确提示当前在 ffrdp/avudp 远程控制中
-    if (app->remote_mode) {
-        char rbuf[48];
-        snprintf(rbuf, sizeof(rbuf), "REMOTE %s  Ctrl+L EXIT",
-                 app->remote_kind == 2 ? "avudp" : "ffrdp");
-        int rw  = text_w(rbuf, s);
-        int pad = scl(s, 6);
-        int bh  = text_h(s) + scl(s, 4);
-        int bx  = x_after - scl(s, 4);
-        int by  = (bmp->height - bh) / 2;
-        fill_rect(bmp, bx, by, rw + pad * 2, bh, 0xE6FFC107u);
-        draw_text(bmp, bx + pad, ty, s, 0xFF14181Fu, rbuf);
-        x_after = bx + rw + pad * 2 + scl(s, 14);
-    }
 
     char info[220];
     int vw = (int)player_get(app->player, PLAYER_KEY_VIDEO_WIDTH , NULL);
@@ -2012,14 +2062,11 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
     case IDEV_CALLBACK_KEY_EVENT: {
         int press = buf ? 1 : 0;
         if (app->remote_mode) {
-            // 远程控制模式：全部按键（含抬起）转发给远端，Ctrl+L 退出
+            // 远程控制模式：全部按键（含抬起）转发给远端，本地组合键 Ctrl+Alt+Q 退出
             if (len > 0) remote_key_event(app, len, press);
             break;
         }
-        if (!press) {
-            if (app->remote_block_l && len == 'L') app->remote_block_l = 0;
-            break;
-        }
+        if (!press) break;
 #if defined(WITH_LIBAVDEV) || defined(WITH_LIBHW)
         if (len == VK_ESCAPE) {
             if (app->zoom_armed || app->drag_mode == 3) {
@@ -2033,7 +2080,7 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
         if (ctrl) {
             // 与 v1.9 testplayer（player.rc 的 accelerator）保持一致：全部为 Ctrl 组合键
             // v1.9 的 Ctrl+A/V(切流)、Ctrl+D(清晰度)、Ctrl+E(效果)、Ctrl+R(渲染类型)、
-            // Ctrl+Y(目标检测) 在 v2 中暂无对应能力，不处理；Ctrl+L 进入/退出远程控制。
+            // Ctrl+Y(目标检测) 在 v2 中暂无对应能力，不处理；Ctrl+L 进入远程控制（退出用 Ctrl+Alt+Q）。
             switch (len) {
             case 'O':     player_open_dialog(app);       break;
             case 'M':     player_toggle_stretch(app);    break;
@@ -2044,7 +2091,7 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
             case 'C':     player_toggle_record(app, "record.mp4"); break;
             case 'W':     player_resize_to_video(app);   break;
             case 'L':
-                if (!app->remote_block_l) remote_toggle(app);
+                remote_toggle(app);
                 break;
             case 'I':
                 app->datarate_show = !app->datarate_show;
@@ -2130,7 +2177,7 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
                 app->dirty_sel = 1;
                 break;
             }
-            if (app->bars_shown == 1 && my >= app->win_h - app->L.bottom_h) {
+            if (app->bottom_shown == 1 && my >= app->win_h - app->L.bottom_h) {
                 int idx = ui_hit_bottom(app, mx, my);
                 app->swallow_up = 1;
                 if (idx >= 0) {
@@ -2453,6 +2500,7 @@ int main(int argc, char *argv[])
     int last_datarate_ms = ui_now_ms() - 2000;
     int last_progress_ms = 0;
     int last_state = -1;
+    int last_remote = 0;
     long last_hw = -1;
     while ((int)vdev_get(myapp.vdev, VDEV_KEY_STATE, NULL) != VDEV_CALLBACK_VDEV_CLOSED) {
         int now = ui_now_ms();
@@ -2474,6 +2522,9 @@ int main(int argc, char *argv[])
         int active_drag = myapp.drag_mode == 1 || myapp.drag_mode == 2;
         int show_always = (st != 1) || myapp.play_completed || myapp.remote_mode;
         int want_bars = !in_sel && (show_always || active_drag || (now - myapp.last_active_ms) < UI_AUTOHIDE_MS);
+        // 远程控制模式：顶栏只保留模式提示条，底栏隐藏（整个窗口的鼠标都转发远端）
+        int want_top    = want_bars;
+        int want_bottom = want_bars && !myapp.remote_mode;
         int want_sel = in_sel;
         int need_render = 0;
 
@@ -2491,8 +2542,16 @@ int main(int argc, char *argv[])
 
         pthread_mutex_lock(&myapp.ui_lock);
 
+        if (myapp.remote_mode != last_remote) {
+            last_remote = myapp.remote_mode;
+            // 远程模式顶栏高度压缩为提示条，退出恢复完整顶栏：重建 top surface 布局
+            if (myapp.bars_shown == 1) { apply_top_surface(&myapp, 1); need_render = 1; }
+            myapp.dirty_top = 1;
+            myapp.dirty_bottom = 1;
+        }
         if (myapp.layout_dirty) {
-            if (myapp.bars_shown == 1) { apply_bar_surfaces(&myapp, 1); need_render = 1; }
+            if (myapp.bars_shown == 1) { apply_top_surface(&myapp, 1); need_render = 1; }
+            if (myapp.bottom_shown == 1) { apply_bottom_surface(&myapp, 1); need_render = 1; }
             if (myapp.sel_shown == 1) { apply_sel_surface(&myapp, 1); need_render = 1; }
             myapp.layout_dirty = 0;
         }
@@ -2500,10 +2559,15 @@ int main(int argc, char *argv[])
             apply_sel_surface(&myapp, want_sel);
             need_render = 1;
         }
-        if (want_bars) {
-            if (myapp.bars_shown != 1) { apply_bar_surfaces(&myapp, 1); need_render = 1; }
+        if (want_top) {
+            if (myapp.bars_shown != 1) { apply_top_surface(&myapp, 1); need_render = 1; }
         } else {
-            if (myapp.bars_shown != 0) { apply_bar_surfaces(&myapp, 0); need_render = 1; }
+            if (myapp.bars_shown != 0) { apply_top_surface(&myapp, 0); need_render = 1; }
+        }
+        if (want_bottom) {
+            if (myapp.bottom_shown != 1) { apply_bottom_surface(&myapp, 1); need_render = 1; }
+        } else {
+            if (myapp.bottom_shown != 0) { apply_bottom_surface(&myapp, 0); need_render = 1; }
         }
 
         if (st != last_state) {
@@ -2516,7 +2580,7 @@ int main(int argc, char *argv[])
             long hw = player_get(myapp.player, PLAYER_KEY_HWDEC, NULL);
             if (hw != last_hw) { last_hw = hw; myapp.dirty_top = 1; }
         }
-        if (myapp.bars_shown == 1 && st == 1 && !myapp.play_completed && now - last_progress_ms >= 100) {
+        if (myapp.bottom_shown == 1 && st == 1 && !myapp.play_completed && now - last_progress_ms >= 100) {
             last_progress_ms = now;
             myapp.dirty_bottom = 1;
         }
@@ -2532,7 +2596,7 @@ int main(int argc, char *argv[])
                     printf("datarate: audio=%d video=%d total=%d B/s (%.1f KB/s)\n", r[0], r[1], r[2], r[2] / 1024.0);
                     fflush(stdout);
                 }
-                if (myapp.bars_shown == 1) myapp.dirty_top = 1;
+                if (myapp.bars_shown == 1 && !myapp.remote_mode) myapp.dirty_top = 1;
             }
         }
 
@@ -2541,7 +2605,7 @@ int main(int argc, char *argv[])
             IDEV *idev = myapp.idev;
             int mx = idev ? idev->curr_mouse_x : 0;
             int my = idev ? idev->curr_mouse_y : 0;
-            if (myapp.bars_shown == 1 && myapp.mouse_valid) {
+            if (!myapp.remote_mode && myapp.bars_shown == 1 && myapp.mouse_valid) {
                 int hv = BTN_NONE;
                 if (my >= myapp.win_h - myapp.L.bottom_h) {
                     int idx = ui_hit_bottom(&myapp, mx, my);
@@ -2568,7 +2632,7 @@ int main(int argc, char *argv[])
             draw_top(&myapp);
             need_render = 1;
         }
-        if (myapp.bars_shown == 1 && myapp.dirty_bottom) {
+        if (myapp.bottom_shown == 1 && myapp.dirty_bottom) {
             myapp.dirty_bottom = 0;
             draw_bottom(&myapp);
             need_render = 1;
