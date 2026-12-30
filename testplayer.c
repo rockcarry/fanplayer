@@ -1689,8 +1689,9 @@ static void remote_enter(MYAPP *app)
     }
 #else
     if (app->idev) {
-        app->remote_last_mx = app->idev->curr_mouse_x;
-        app->remote_last_my = app->idev->curr_mouse_y;
+        IDEV *idev = (IDEV*)app->idev;
+        app->remote_last_mx = idev->curr_mouse_x;
+        app->remote_last_my = idev->curr_mouse_y;
     }
 #endif
     printf("remote control: on (%s)  [Ctrl+Alt+Q to exit]\n", kind == 2 ? "avudp" : "ffrdp");
@@ -1796,8 +1797,9 @@ static void remote_poll(MYAPP *app)
     }
 #else
     if (app->idev) {
-        int mx = app->idev->curr_mouse_x;
-        int my = app->idev->curr_mouse_y;
+        IDEV *idev = (IDEV*)app->idev;
+        int mx = idev->curr_mouse_x;
+        int my = idev->curr_mouse_y;
         int dx = mx - app->remote_last_mx;
         int dy = my - app->remote_last_my;
         app->remote_last_mx = mx;
