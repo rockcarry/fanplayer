@@ -7,10 +7,33 @@
 #include <libavutil/error.h>
 #include <libavutil/log.h>
 #include <libavutil/time.h>
-#include <libfuncs/ringbuf.h>
 #include <ffhttpd/avmuxer.h>
 #include <ffrdp.h>
 #include "ffrdpsrc.h"
+
+static int ringbuf_write(char *rbuf, int maxsize, int tail, char *src, int len)
+{
+    char *buf1 = rbuf    + tail;
+    int   len1 = maxsize - tail < len ? maxsize - tail : len;
+    char *buf2 = rbuf;
+    int   len2 = len - len1;
+    memcpy(buf1, src + 0   , len1);
+    memcpy(buf2, src + len1, len2);
+    return (tail + len) % maxsize;
+}
+
+static int ringbuf_read(char *rbuf, int maxsize, int head, char *dst, int len)
+{
+    char *buf1 = rbuf    + head;
+    int   len1 = maxsize - head < len ? maxsize - head : len;
+    char *buf2 = rbuf;
+    int   len2 = len - len1;
+    if (dst) {
+        memcpy(dst + 0   , buf1, len1);
+        memcpy(dst + len1, buf2, len2);
+    }
+    return (head + len) % maxsize;
+}
 
 /* 与发送端（ipcam-app 的 ffrdpsrv）的流序号约定，见 ffrdpsrc.h */
 #define STREAM_AUDIO   FFRDPSRC_STREAM_AUDIO

@@ -129,7 +129,7 @@ AM_CONDITIONAL([ENABLE_DEBUG], [test x"$enable_debug" = x"yes"])
 # Checks for libavdev
 AC_ARG_WITH([libavdev], [AS_HELP_STRING([--with-libavdev], [--with-libavdev, use libavdev for audio & video rendering])], [], [with_libavdev="no"])
 AS_IF([test "x$with_libavdev" != "xno"],
-  [ PKG_CHECK_MODULES(LIBAVDEV, [libavdev >= 1.0.0])
+  [ PKG_CHECK_MODULES(LIBAVDEV, [libavdev >= 1.3.0])
     LIBAVDEV_VERSION=`$PKG_CONFIG libavdev --modversion`
     AC_MSG_NOTICE("using libavdev version $LIBAVDEV_VERSION")
     CFLAGS="$CFLAGS `$PKG_CONFIG libavdev --cflags`"

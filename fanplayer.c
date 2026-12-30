@@ -13,6 +13,9 @@
 #include "ffrdpsrc.h"
 #include "datarate.h"
 #include "fanplayer.h"
+#ifdef WITH_LIBAVDEV
+#include "libavdev/vdev.h"
+#endif
 #ifdef WITH_LIBHW
 #include "libhw/vdev.h"
 #endif
@@ -316,7 +319,7 @@ static int hwdec_create_dxva2_shared(PLAYER *player)
 
 long player_vdev_handle_dxva2_hwaccel(void *vdev, int msg, void *buf, int len)
 {
-#ifdef WITH_LIBHW
+#if defined(WITH_LIBHW) || defined(WITH_LIBAVDEV)
     if (!vdev) return 0;
     if (msg == PLAYER_VDEV_GET_D3D_DEVMGR) {
         if (!buf || len < (int)sizeof(void*)) return 0;
