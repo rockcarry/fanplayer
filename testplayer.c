@@ -91,6 +91,12 @@ static int ui_now_ms(void)
 #ifndef VK_CONTROL
 #define VK_CONTROL    0x11
 #endif
+#ifndef VK_SHIFT
+#define VK_SHIFT      0x10
+#endif
+#ifndef VK_MENU
+#define VK_MENU       0x12
+#endif
 #ifndef VK_UP
 #define VK_UP         0x26
 #endif
@@ -219,6 +225,20 @@ typedef struct {
     int   right_cancel;
     int   vol_saved_db;
     int   top_click_ms, top_click_x, top_click_y; // 标题栏双击检测（最大化/还原）
+
+    // live stream / remote control (livedesk)
+    int   live;                 // 1 = 直播流（rtsp/rtmp/ffrdp/avudp），不支持暂停
+    int   remote_mode;          // 1 = 远程控制模式（Ctrl+L 切换）
+    int   remote_kind;          // 0 无 / 1 ffrdp / 2 avudp
+    int   remote_btns;          // 已按下的键（协议位图：bit0 左 / bit1 右 / bit2 中）
+    int   remote_ctrl_down;     // 本地 Ctrl 状态（退出组合键检测）
+    int   remote_l_down;        // 本地 L 状态
+    int   remote_l_suppress;    // 进入模式时正按住 L：先等 L 抬起，避免连发/回车误退出
+    int   remote_block_l;       // 退出组合键后 L 还没抬起，屏蔽本地 Ctrl+L 重入
+    int   remote_timer_ms;      // 上次 20ms 鼠标轮询时刻
+    int   remote_cursor_hidden; // 已隐藏光标
+    int   remote_inactive;      // 远程模式中窗口失焦（已发释放）
+    int   remote_last_mx, remote_last_my; // 非 Windows 光标回退用
 } MYAPP;
 
 #if defined(WITH_LIBAVDEV) || defined(WITH_LIBHW)
@@ -1111,13 +1131,269 @@ static void finish_selection(MYAPP *app, int x, int y)
 
 static void player_toggle_pause(MYAPP *app)
 {
+    if (app->live) return; // 直播流不支持暂停
     int playing = (int)player_get(app->player, PLAYER_KEY_STATE, NULL) == 1;
-    // PLAYER_KEY_* 的值一律按 intptr_t 传指针（32 位/64 位都对），不能直接 (void*)整数
+    // PLAYER_KEY_* 的值一律按 intptr_t 传指针（32/64 位都对），不能直接 (void*)整数
     player_set(app->player, PLAYER_KEY_STATE, (void*)(intptr_t)(playing ? 2 : 1));
     app->play_completed = 0;
     app->dirty_top = 1;
     app->dirty_bottom = 1;
     app->last_active_ms = ui_now_ms();
+}
+
+/* ---------------- 远程控制（livedesk，与 v1.9 行为一致） ----------------
+ * 只在 ffrdp / avudp（含 p2p）播放时可用：
+ *   Ctrl+L 进入：隐藏光标、把光标钉在窗口中心，按相对位移（2/3 灵敏度）发鼠标移动；
+ *                键盘（含抬起）、左右中键、滚轮全部转发给远端；
+ *   Ctrl+L 再按一次退出：先把仍按住的键/鼠标释放，再恢复光标。
+ * 窗口失焦时自动停止轮询并释放修饰键/鼠标键，重获焦点后恢复。 */
+static int remote_stream_kind(const char *url)
+{
+    if (!url) return 0;
+    if (strncmp(url, "ffrdp://"        , 8 ) == 0 ||
+        strncmp(url, "ffrdponffp2p://", 15) == 0) return 1;
+    if (strncmp(url, "avudp://"        , 8 ) == 0 ||
+        strncmp(url, "avudponffp2p://", 15) == 0) return 2;
+    return 0;
+}
+
+static void remote_send_packet(MYAPP *app, const uint8_t *payload, int len)
+{
+    PLAYER_REMOTE_CTRL ctrl;
+    ctrl.data = (void*)payload;
+    ctrl.len  = len;
+    player_set(app->player, PLAYER_KEY_REMOTE_CTRL, &ctrl);
+}
+
+// payload: [2, int8 dx, int8 dy, u8 btns, int8 wheel]
+static void remote_send_mouse(MYAPP *app, int dx, int dy, int btns, int wheel)
+{
+    uint8_t p[5];
+    dx    = clamp_int(dx   , -127, 127);
+    dy    = clamp_int(dy   , -127, 127);
+    wheel = clamp_int(wheel, -127, 127);
+    p[0] = 2;
+    p[1] = (uint8_t)(int8_t)dx;
+    p[2] = (uint8_t)(int8_t)dy;
+    p[3] = (uint8_t)(btns & 7);
+    p[4] = (uint8_t)(int8_t)wheel;
+    remote_send_packet(app, p, 5);
+}
+
+static int remote_key_scancode(int vk, int *ext)
+{
+#ifdef WIN32
+    UINT sc = MapVirtualKeyA((UINT)vk, 0);
+    UINT sx = MapVirtualKeyA((UINT)vk, 4); // MAPVK_VK_TO_VSC_EX
+    *ext = (sx > 0xFF) ? 1 : 0;
+    return (int)(sc & 0xFF);
+#else
+    switch (vk) {
+    case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28:
+    case 0x2D: case 0x2E: case 0x90: case 0x5B: case 0x5C: case 0xA3: case 0xA5: case 0x6F:
+        *ext = 1; break;
+    default:
+        *ext = 0; break;
+    }
+    return 0;
+#endif
+}
+
+// payload: [3, u8 key(VK), u8 scancode, u8 flags1, u8 flags2]；flags1: bit0 扩展键 / bit7 抬起
+static void remote_send_key(MYAPP *app, int vk, int press)
+{
+    uint8_t p[5];
+    int ext = 0;
+    int sc = remote_key_scancode(vk, &ext);
+    p[0] = 3;
+    p[1] = (uint8_t)(vk & 0xFF);
+    p[2] = (uint8_t)(sc & 0xFF);
+    p[3] = (uint8_t)((ext ? 0x01 : 0x00) | (press ? 0x00 : 0x80));
+    p[4] = 0;
+    remote_send_packet(app, p, 5);
+}
+
+#ifdef WIN32
+static int remote_win_active(MYAPP *app)
+{
+    HWND hwnd = (HWND)(intptr_t)vdev_get(app->vdev, VDEV_KEY_HWND, NULL);
+    if (!hwnd) return 1;
+    return GetForegroundWindow() == hwnd;
+}
+
+static void remote_cursor_center(MYAPP *app, int *cx, int *cy)
+{
+    HWND hwnd = (HWND)(intptr_t)vdev_get(app->vdev, VDEV_KEY_HWND, NULL);
+    RECT rc;
+    if (hwnd && GetClientRect(hwnd, &rc)) {
+        POINT pt;
+        pt.x = (rc.left + rc.right) / 2;
+        pt.y = (rc.top + rc.bottom) / 2;
+        ClientToScreen(hwnd, &pt);
+        *cx = pt.x;
+        *cy = pt.y;
+        return;
+    }
+    *cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+    *cy = GetSystemMetrics(SM_CYSCREEN) / 2;
+}
+#endif
+
+static void remote_release_all(MYAPP *app)
+{
+    remote_send_key(app, VK_CONTROL, 0);
+    remote_send_key(app, VK_SHIFT  , 0);
+    remote_send_key(app, VK_MENU   , 0);
+    if (app->remote_btns) {
+        app->remote_btns = 0;
+        remote_send_mouse(app, 0, 0, 0, 0);
+    }
+    app->remote_ctrl_down = 0;
+    app->remote_l_down = 0;
+}
+
+static void remote_enter(MYAPP *app)
+{
+    const char *url = (const char*)(intptr_t)player_get(app->player, PLAYER_KEY_URL, NULL);
+    int kind = remote_stream_kind(url);
+    if (!kind) {
+        printf("remote control: only available for ffrdp/avudp streams\n");
+        fflush(stdout);
+        return;
+    }
+    app->remote_mode = 1;
+    app->remote_kind = kind;
+    app->remote_btns = 0;
+    app->remote_inactive = 0;
+    app->remote_timer_ms = ui_now_ms() - 20;
+    // 进入时 Ctrl 可能仍按住（Ctrl+L）；等 L 抬起后才允许再次用 Ctrl+L 退出
+    app->remote_ctrl_down  = (app->idev && idev_getkey(app->idev, VK_CONTROL)) ? 1 : 0;
+    app->remote_l_down     = 0;
+    app->remote_l_suppress = 1;
+    app->zoom_armed = 0;
+#ifdef WIN32
+    {
+        int cx, cy;
+        remote_cursor_center(app, &cx, &cy);
+        SetCursorPos(cx, cy);
+        if (!app->remote_cursor_hidden) {
+            vdev_set(app->vdev, VDEV_KEY_CURSOR_HIDE, (void*)(intptr_t)1);
+            app->remote_cursor_hidden = 1;
+        }
+    }
+#else
+    if (app->idev) {
+        app->remote_last_mx = app->idev->curr_mouse_x;
+        app->remote_last_my = app->idev->curr_mouse_y;
+    }
+#endif
+    printf("remote control: on (%s)  [Ctrl+L to exit]\n", kind == 2 ? "avudp" : "ffrdp");
+    fflush(stdout);
+    app->dirty_top = 1;
+    app->dirty_bottom = 1;
+    app->last_active_ms = ui_now_ms();
+}
+
+static void remote_leave(MYAPP *app)
+{
+    if (!app->remote_mode) return;
+    remote_release_all(app);
+    app->remote_mode = 0;
+    app->remote_inactive = 0;
+    app->remote_l_suppress = 0;
+#ifdef WIN32
+    if (app->remote_cursor_hidden) {
+        vdev_set(app->vdev, VDEV_KEY_CURSOR_HIDE, (void*)0);
+        app->remote_cursor_hidden = 0;
+    }
+#endif
+    printf("remote control: off\n");
+    fflush(stdout);
+    app->dirty_top = 1;
+    app->dirty_bottom = 1;
+    app->last_active_ms = ui_now_ms();
+}
+
+static void remote_toggle(MYAPP *app)
+{
+    if (app->remote_mode) remote_leave(app);
+    else remote_enter(app);
+}
+
+// 远程模式下的本地键盘事件（按下/抬起都要转发）
+static void remote_key_event(MYAPP *app, int vk, int press)
+{
+    if (!app->remote_mode) return;
+
+    if (vk == 'L') {
+        if (app->remote_l_suppress) {
+            // 进入模式那次的 L 仍按着：等它抬起之前不参与退出组合，也不转发连发
+            if (!press) {
+                app->remote_l_suppress = 0;
+                app->remote_l_down = 0;
+            }
+            return;
+        }
+        app->remote_l_down = press ? 1 : 0;
+    } else if (vk == VK_CONTROL) {
+        app->remote_ctrl_down = press ? 1 : 0;
+    }
+
+    if (app->remote_ctrl_down && app->remote_l_down) {
+        remote_leave(app);
+        app->remote_block_l = 1; // 等本地 L 抬起后才允许再次 Ctrl+L 进入
+        return;
+    }
+    remote_send_key(app, vk, press);
+}
+
+// 主循环按 ~20ms 调一次：光标钉回中心，按相对位移转发鼠标移动；处理窗口失焦/恢复
+static void remote_poll(MYAPP *app)
+{
+    int now = ui_now_ms();
+    if (!app->remote_mode) return;
+    if ((int)(now - app->remote_timer_ms) < 20) return;
+    app->remote_timer_ms = now;
+
+    int active = 1;
+#ifdef WIN32
+    active = remote_win_active(app);
+    if (active) {
+        int cx, cy;
+        POINT pt;
+        remote_cursor_center(app, &cx, &cy);
+        GetCursorPos(&pt);
+        int dx = (pt.x - cx) * 2 / 3;
+        int dy = (pt.y - cy) * 2 / 3;
+        dx = clamp_int(dx, -127, 127);
+        dy = clamp_int(dy, -127, 127);
+        if (pt.x != cx || pt.y != cy) SetCursorPos(cx, cy);
+        if (dx || dy) remote_send_mouse(app, dx, dy, app->remote_btns, 0);
+    }
+#else
+    if (app->idev) {
+        int mx = app->idev->curr_mouse_x;
+        int my = app->idev->curr_mouse_y;
+        int dx = mx - app->remote_last_mx;
+        int dy = my - app->remote_last_my;
+        app->remote_last_mx = mx;
+        app->remote_last_my = my;
+        if (dx || dy) remote_send_mouse(app, dx, dy, app->remote_btns, 0);
+    }
+#endif
+    if (!active && !app->remote_inactive) {
+        app->remote_inactive = 1;
+        remote_release_all(app);
+    } else if (active && app->remote_inactive) {
+        app->remote_inactive = 0;
+#ifdef WIN32
+        {
+            int cx, cy;
+            remote_cursor_center(app, &cx, &cy);
+            SetCursorPos(cx, cy);
+        }
+#endif
+    }
 }
 
 static void player_toggle_record(MYAPP *app, const char *fixed)
@@ -1175,6 +1451,7 @@ static void player_toggle_speed_type(MYAPP *app)
 
 static void player_step(MYAPP *app, int dir)
 {
+    if (app->live) return; // 直播流不支持单步
     player_set(app->player, PLAYER_KEY_STEP, (void*)(intptr_t)dir);
     printf("step %s\n", dir > 0 ? "forward" : "backward");
     fflush(stdout);
@@ -1395,6 +1672,21 @@ static void draw_top(MYAPP *app)
     draw_text(bmp, tx, ty, s, COL_TEXT, status);
     int x_after = tx + text_w(status, s) + scl(s, 14);
 
+    // remote control mode badge: 明确提示当前在 ffrdp/avudp 远程控制中
+    if (app->remote_mode) {
+        char rbuf[48];
+        snprintf(rbuf, sizeof(rbuf), "REMOTE %s  Ctrl+L EXIT",
+                 app->remote_kind == 2 ? "avudp" : "ffrdp");
+        int rw  = text_w(rbuf, s);
+        int pad = scl(s, 6);
+        int bh  = text_h(s) + scl(s, 4);
+        int bx  = x_after - scl(s, 4);
+        int by  = (bmp->height - bh) / 2;
+        fill_rect(bmp, bx, by, rw + pad * 2, bh, 0xE6FFC107u);
+        draw_text(bmp, bx + pad, ty, s, 0xFF14181Fu, rbuf);
+        x_after = bx + rw + pad * 2 + scl(s, 14);
+    }
+
     char info[220];
     int vw = (int)player_get(app->player, PLAYER_KEY_VIDEO_WIDTH , NULL);
     int vh = (int)player_get(app->player, PLAYER_KEY_VIDEO_HEIGHT, NULL);
@@ -1530,8 +1822,8 @@ static void draw_bottom(MYAPP *app)
     // ---- control row ----
     draw_labeled_btn(app, bmp, BTN_OPEN, "OPEN", 1);
     draw_icon_btn(app, bmp, BTN_PREV, 1);
-    draw_icon_btn(app, bmp, BTN_PLAY, 1);
-    draw_icon_btn(app, bmp, BTN_NEXT, 1);
+    draw_icon_btn(app, bmp, BTN_PLAY, app->live ? 0 : 1); // 直播流不支持暂停
+    draw_icon_btn(app, bmp, BTN_NEXT, app->live ? 0 : 1);
     draw_icon_btn(app, bmp, BTN_SPEED_DEC, 1);
     draw_icon_btn(app, bmp, BTN_SPEED_INC, 1);
 
@@ -1717,68 +2009,81 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
     case VDEV_CALLBACK_VDEV_CLOSED:
         break;
 #endif
-    case IDEV_CALLBACK_KEY_EVENT:
-        if (buf) {
-#if defined(WITH_LIBAVDEV) || defined(WITH_LIBHW)
-            if (len == VK_ESCAPE) {
-                if (app->zoom_armed || app->drag_mode == 3) {
-                    cancel_selection(app);
-                    app->right_cancel = 0;
-                    return 0;
-                }
-                return 1;
-            }
-            int ctrl = app->idev ? idev_getkey(app->idev, VK_CONTROL) : 0;
-            if (ctrl) {
-                // 与 v1.9 testplayer（player.rc 的 accelerator）保持一致：全部为 Ctrl 组合键
-                // v1.9 的 Ctrl+A/V(切流)、Ctrl+D(清晰度)、Ctrl+E(效果)、Ctrl+L(livedesk)、
-                // Ctrl+R(渲染类型)、Ctrl+Y(目标检测) 在 v2 中暂无对应能力，不处理。
-                switch (len) {
-                case 'O':     player_open_dialog(app);       break;
-                case 'M':     player_toggle_stretch(app);    break;
-                case VK_DOWN: player_adjust_speed(app, -10); break;
-                case VK_UP:   player_adjust_speed(app, +10); break;
-                case 'T':     player_toggle_speed_type(app); break;
-                case 'X':     player_toggle_rotate(app);     break;
-                case 'C':     player_toggle_record(app, "record.mp4"); break;
-                case 'W':     player_resize_to_video(app);   break;
-                case 'I':
-                    app->datarate_show = !app->datarate_show;
-                    printf("datarate: %s\n", app->datarate_show ? "on" : "off");
-                    fflush(stdout);
-                    break;
-                case 'B':     player_step(app, -1);      break;
-                case 'F':     player_step(app, +1);      break;
-                case 'S':     player_take_snapshot(app); break;
-                case '0':     reset_zoom(app);           break;
-                }
-            } else {
-                // 无修饰键的快捷操作（空格播放/暂停、, . 单步等）
-                switch (len) {
-                case ' ':
-                    player_toggle_pause(app);
-                    break;
-                case 'S': player_toggle_stretch(app); break;
-                case VK_OEM_MINUS: player_adjust_speed(app, -10); break;
-                case VK_OEM_PLUS:  player_adjust_speed(app, +10); break;
-                case 'R': player_toggle_record(app, NULL); break;
-                case 'P': player_take_snapshot(app); break;
-                case 'O': player_open_dialog(app);   break;
-                case '0': reset_zoom(app);           break;
-                // 注意：Windows 下 , . 的 wParam 是 VK_OEM_COMMA(0xBC) / VK_OEM_PERIOD(0xBE)，不是 ASCII ',' '.'
-                case VK_OEM_COMMA:  player_step(app, -1); break;
-                case VK_OEM_PERIOD: player_step(app, +1); break;
-                }
-            }
-            app->last_active_ms = ui_now_ms();
-            app->dirty_top = 1;
-            app->dirty_bottom = 1;
-#endif
+    case IDEV_CALLBACK_KEY_EVENT: {
+        int press = buf ? 1 : 0;
+        if (app->remote_mode) {
+            // 远程控制模式：全部按键（含抬起）转发给远端，Ctrl+L 退出
+            if (len > 0) remote_key_event(app, len, press);
+            break;
         }
+        if (!press) {
+            if (app->remote_block_l && len == 'L') app->remote_block_l = 0;
+            break;
+        }
+#if defined(WITH_LIBAVDEV) || defined(WITH_LIBHW)
+        if (len == VK_ESCAPE) {
+            if (app->zoom_armed || app->drag_mode == 3) {
+                cancel_selection(app);
+                app->right_cancel = 0;
+                return 0;
+            }
+            return 1;
+        }
+        int ctrl = app->idev ? idev_getkey(app->idev, VK_CONTROL) : 0;
+        if (ctrl) {
+            // 与 v1.9 testplayer（player.rc 的 accelerator）保持一致：全部为 Ctrl 组合键
+            // v1.9 的 Ctrl+A/V(切流)、Ctrl+D(清晰度)、Ctrl+E(效果)、Ctrl+R(渲染类型)、
+            // Ctrl+Y(目标检测) 在 v2 中暂无对应能力，不处理；Ctrl+L 进入/退出远程控制。
+            switch (len) {
+            case 'O':     player_open_dialog(app);       break;
+            case 'M':     player_toggle_stretch(app);    break;
+            case VK_DOWN: player_adjust_speed(app, -10); break;
+            case VK_UP:   player_adjust_speed(app, +10); break;
+            case 'T':     player_toggle_speed_type(app); break;
+            case 'X':     player_toggle_rotate(app);     break;
+            case 'C':     player_toggle_record(app, "record.mp4"); break;
+            case 'W':     player_resize_to_video(app);   break;
+            case 'L':
+                if (!app->remote_block_l) remote_toggle(app);
+                break;
+            case 'I':
+                app->datarate_show = !app->datarate_show;
+                printf("datarate: %s\n", app->datarate_show ? "on" : "off");
+                fflush(stdout);
+                break;
+            case 'B':     player_step(app, -1);      break;
+            case 'F':     player_step(app, +1);      break;
+            case 'S':     player_take_snapshot(app); break;
+            case '0':     reset_zoom(app);           break;
+            }
+        } else {
+            // 无修饰键的快捷操作（空格播放/暂停、, . 单步等）
+            switch (len) {
+            case ' ':
+                player_toggle_pause(app);
+                break;
+            case 'S': player_toggle_stretch(app); break;
+            case VK_OEM_MINUS: player_adjust_speed(app, -10); break;
+            case VK_OEM_PLUS:  player_adjust_speed(app, +10); break;
+            case 'R': player_toggle_record(app, NULL); break;
+            case 'P': player_take_snapshot(app); break;
+            case 'O': player_open_dialog(app);   break;
+            case '0': reset_zoom(app);           break;
+            // 注意：Windows 下 , . 的 wParam 是 VK_OEM_COMMA(0xBC) / VK_OEM_PERIOD(0xBE)，不是 ASCII ',' '.'
+            case VK_OEM_COMMA:  player_step(app, -1); break;
+            case VK_OEM_PERIOD: player_step(app, +1); break;
+            }
+        }
+        app->last_active_ms = ui_now_ms();
+        app->dirty_top = 1;
+        app->dirty_bottom = 1;
+#endif
         break;
+    }
 #if defined(WITH_LIBAVDEV) || defined(WITH_LIBHW)
     case IDEV_CALLBACK_MOUSE_MOVE:
         if (!idev) break;
+        if (app->remote_mode) break; // 远程模式：相对移动由 remote_poll 轮询光标发送
         app->mouse_x = idev->curr_mouse_x;
         app->mouse_y = idev->curr_mouse_y;
         app->mouse_valid = 1;
@@ -1805,6 +2110,11 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
         break;
     case IDEV_CALLBACK_MOUSE_LBTNDOWN:
         if (!idev) break;
+        if (app->remote_mode) {
+            app->remote_btns |= 1;
+            remote_send_mouse(app, 0, 0, app->remote_btns, 0);
+            break;
+        }
         app->mouse_x = idev->curr_mouse_x;
         app->mouse_y = idev->curr_mouse_y;
         app->mouse_valid = 1;
@@ -1906,6 +2216,11 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
         break;
     case IDEV_CALLBACK_MOUSE_LBTNUP:
         if (!idev) break;
+        if (app->remote_mode) {
+            app->remote_btns &= ~1;
+            remote_send_mouse(app, 0, 0, app->remote_btns, 0);
+            break;
+        }
         app->mouse_x = idev->curr_mouse_x;
         app->mouse_y = idev->curr_mouse_y;
         app->last_active_ms = ui_now_ms();
@@ -1932,6 +2247,11 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
         break;
     case IDEV_CALLBACK_MOUSE_RBTNDOWN:
         if (!idev) break;
+        if (app->remote_mode) {
+            app->remote_btns |= 2; // 协议位图：bit1 右键
+            remote_send_mouse(app, 0, 0, app->remote_btns, 0);
+            break;
+        }
         app->last_active_ms = ui_now_ms();
         if (app->zoom_armed || app->drag_mode == 3) {
             cancel_selection(app);
@@ -1939,8 +2259,37 @@ static long my_idev_cb(void *cbctx, int type, void *buf, int len)
         }
         break;
     case IDEV_CALLBACK_MOUSE_RBTNUP:
+        if (!idev) break;
+        if (app->remote_mode) {
+            app->remote_btns &= ~2;
+            remote_send_mouse(app, 0, 0, app->remote_btns, 0);
+            break;
+        }
         if (app->right_cancel) { app->right_cancel = 0; break; }
         if (!(app->zoom_armed || app->drag_mode == 3)) reset_zoom(app);
+        break;
+    case IDEV_CALLBACK_MOUSE_MBTNDOWN:
+        if (!idev) break;
+        if (!app->remote_mode) break;
+        app->remote_btns |= 4; // 协议位图：bit2 中键
+        remote_send_mouse(app, 0, 0, app->remote_btns, 0);
+        break;
+    case IDEV_CALLBACK_MOUSE_MBTNUP:
+        if (!idev) break;
+        if (!app->remote_mode) break;
+        app->remote_btns &= ~4;
+        remote_send_mouse(app, 0, 0, app->remote_btns, 0);
+        break;
+    case IDEV_CALLBACK_MOUSE_WHEEL:
+        if (!idev || !app->remote_mode) break;
+        {
+            int delta = len;
+            int wheel;
+            if (!delta) break;
+            wheel = delta / 120;
+            if (wheel == 0) wheel = delta > 0 ? 1 : -1;
+            remote_send_mouse(app, 0, 0, app->remote_btns, wheel);
+        }
         break;
 #endif
     }
@@ -1955,7 +2304,12 @@ static long my_player_cb(void *cbctx, int msg, void *buf, int len)
 #if defined(WITH_LIBAVDEV) || defined(WITH_LIBHW)
             update_surface_layout(app);
             app->play_completed = 0;
+            app->live = (int)player_get(app->player, PLAYER_KEY_LIVE, NULL);
+            if (app->remote_mode &&
+                !remote_stream_kind((const char*)(intptr_t)player_get(app->player, PLAYER_KEY_URL, NULL)))
+                remote_leave(app);
             app->dirty_top = 1;
+            app->dirty_bottom = 1;
             app->last_active_ms = ui_now_ms();
 #endif
             player_set(app->player, PLAYER_KEY_STATE, (void*)1);
@@ -2104,10 +2458,21 @@ int main(int argc, char *argv[])
         int now = ui_now_ms();
         refresh_window_metrics(&myapp);
 
+        {
+            int live = (int)player_get(myapp.player, PLAYER_KEY_LIVE, NULL);
+            if (live != myapp.live) {
+                myapp.live = live;
+                myapp.dirty_top = 1;
+                myapp.dirty_bottom = 1;
+                if (!live && myapp.remote_mode) remote_leave(&myapp);
+            }
+        }
+        if (myapp.remote_mode) remote_poll(&myapp);
+
         int st = (int)player_get(myapp.player, PLAYER_KEY_STATE, NULL);
         int in_sel = myapp.zoom_armed || myapp.drag_mode == 3;
         int active_drag = myapp.drag_mode == 1 || myapp.drag_mode == 2;
-        int show_always = (st != 1) || myapp.play_completed;
+        int show_always = (st != 1) || myapp.play_completed || myapp.remote_mode;
         int want_bars = !in_sel && (show_always || active_drag || (now - myapp.last_active_ms) < UI_AUTOHIDE_MS);
         int want_sel = in_sel;
         int need_render = 0;
@@ -2221,6 +2586,7 @@ int main(int argc, char *argv[])
         pthread_mutex_unlock(&myapp.ui_lock);
         usleep(2 * 1000);
     }
+    if (myapp.remote_mode) remote_leave(&myapp);
 #endif
 
     player_exit(myapp.player);

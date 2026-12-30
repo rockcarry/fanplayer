@@ -137,6 +137,8 @@ typedef struct {
 
     char  rec[PATH_MAX]; // record file
     char  url[PATH_MAX]; // open url
+    int   live;          // 1: live stream (rtsp/rtmp/ffrdp/avudp), pause disabled
+    int   avsync_user;   // 1: i_avts_sync_mode explicitly set by user (do not override default for live)
 
     // video deinterlace (yadif: buffer -> yadif -> buffersink)
     int               video_deinterlace; // w  0 - disable, 1 - enable
@@ -236,6 +238,27 @@ static void player_update_status(PLAYER *player, int clear, int set)
     if (player->ffrender && player->render_paused != paused) {
         player->render_paused = paused;
         render_set(player->ffrender, "i_paused", (void*)(intptr_t)paused);
+    }
+}
+
+static int url_is_live(const char *url)
+{
+    if (!url) return 0;
+    return strncmp(url, "rtsp://"        , 7 ) == 0
+        || strncmp(url, "rtmp://"        , 7 ) == 0
+        || strncmp(url, "ffrdp://"       , 8 ) == 0
+        || strncmp(url, "ffrdponffp2p://", 15) == 0
+        || strncmp(url, "avudp://"       , 8 ) == 0
+        || strncmp(url, "avudponffp2p://", 15) == 0;
+}
+
+// URL 变化时更新直播标志；未显式设置 i_avts_sync_mode 时，直播流缺省 2（无 avts 同步），文件恢复 0
+static void player_update_live(PLAYER *player)
+{
+    int live = url_is_live(player->url);
+    player->live = live;
+    if (!player->avsync_user && player->ffrender) {
+        render_set(player->ffrender, PLAYER_KEY_AVSYNC_MODE, (void*)(intptr_t)(live ? 2 : 0));
     }
 }
 
@@ -1176,11 +1199,13 @@ static void player_state(void *ctx, int state)
         player_update_status(player, 0xFFFFFFFF, 0);
         if (state == 0) break;
     case 1:
+        if (player->live) player_update_status(player, PS_R_PAUSE|PS_A_PAUSE|PS_V_PAUSE, 0);
         if (!player->avdemux_thread) pthread_create(&player->avdemux_thread, NULL, av_demux_thread_proc, player);
         render_set(player->ffrender, "i_reset", (void*)-1);
         player_update_status(player, ~PS_CLOSE, 0);
         break;
     case 2:
+        if (player->live) break; // 直播流不支持暂停
         player_update_status(player, 0, PS_R_PAUSE);
         break;
     }
@@ -1245,13 +1270,22 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     player->status   = PS_A_PAUSE|PS_V_PAUSE|PS_R_PAUSE; // make sure player paused
     int render_queue = atoi(parse_params(params, "i_render_queue", strval, sizeof(strval)) ? strval : "0");
     player->ffrender = render_init(NULL, player->callback, player->cbctx, render_queue);
-    render_set(player->ffrender, PLAYER_KEY_AVSYNC_MODE, (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_AVSYNC_MODE, strval, sizeof(strval)) ? strval : "0"));
+    {
+        char *avsync = parse_params(params, PLAYER_KEY_AVSYNC_MODE, strval, sizeof(strval));
+        if (avsync) {
+            player->avsync_user = 1;
+            render_set(player->ffrender, PLAYER_KEY_AVSYNC_MODE, (void*)(intptr_t)atoi(avsync));
+        } else {
+            render_set(player->ffrender, PLAYER_KEY_AVSYNC_MODE, (void*)(intptr_t)0);
+        }
+    }
     render_set(player->ffrender, PLAYER_KEY_AUDIO_NPKT , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_AUDIO_NPKT , strval, sizeof(strval)) ? strval : "0"));
     render_set(player->ffrender, PLAYER_KEY_VIDEO_NPKT , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_VIDEO_NPKT , strval, sizeof(strval)) ? strval : "0"));
     render_set(player->ffrender, PLAYER_KEY_SPEED_TYPE , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_SPEED_TYPE , strval, sizeof(strval)) ? strval : "0"));
     render_set(player->ffrender, PLAYER_KEY_VOLUME     , (void*)(intptr_t)atoi(parse_params(params, PLAYER_KEY_VOLUME     , strval, sizeof(strval)) ? strval : "0"));
     player->datarate = datarate_create();
     player->pktqueue = pktqueue_create(0);
+    player_update_live(player);
 
     pthread_mutex_init(&player->player_lock, NULL); // init player lock
     pthread_mutex_init(&player->status_lock, NULL); // init status lock
@@ -1316,13 +1350,29 @@ long player_set(void *ctx, char *key, void *val)
         player_seek(player, (intptr_t)val);
     } else if (strcmp(key, PLAYER_KEY_URL) == 0 && val) {
         strncpy(player->url, val, sizeof(player->url) - 1);
+        player_update_live(player);
         if (player->url[0] && player->open_autoplay) player_set(player, PLAYER_KEY_STATE, (void*)4);
     } else if (strcmp(key, PLAYER_KEY_STATE) == 0) {
         player_state(player, (intptr_t)val);
     } else if (strcmp(key, PLAYER_KEY_STEP) == 0) {
         int dir = (int)(intptr_t)val;
+        if (player->live) return 0; // 直播流不支持单步
         if (dir > 0) player_update_status(player, 0, PS_R_PAUSE | PS_R_STEP);
         else if (dir < 0) player_step_backward(player);
+    } else if (strcmp(key, PLAYER_KEY_AVSYNC_MODE) == 0) {
+        player->avsync_user = 1;
+        return render_set(player->ffrender, key, val);
+    } else if (strcmp(key, PLAYER_KEY_REMOTE_CTRL) == 0) {
+        PLAYER_REMOTE_CTRL *ctrl = (PLAYER_REMOTE_CTRL*)val;
+        long ret = -1;
+        if (!ctrl || !ctrl->data || ctrl->len < 1 || ctrl->len > 64) return -1;
+        pthread_mutex_lock(&player->player_lock);
+        if (player->ffrdpsrc)
+            ret = ffrdpsrc_send_ctrl((FFRDPSRC*)player->ffrdpsrc, ctrl->data, ctrl->len);
+        else if (player->avudpsrc)
+            ret = avudpsrc_send_ctrl((AVUDPSRC*)player->avudpsrc, ctrl->data, ctrl->len);
+        pthread_mutex_unlock(&player->player_lock);
+        return ret;
     } else if (strcmp(key, PLAYER_KEY_RECFILE) == 0) {
         if (val) {
             strncpy(player->rec, val, sizeof(player->rec) - 1);
@@ -1373,6 +1423,7 @@ long player_get(void *ctx, char *key, void *val)
         return hw ? (long)player->hwdec_str : 0;
     }
     if (strcmp(key, PLAYER_KEY_URL    ) == 0) return (long)player->url;
+    if (strcmp(key, PLAYER_KEY_LIVE   ) == 0) return player->live ? 1 : 0;
     if (strcmp(key, PLAYER_KEY_STATE  ) == 0) {
         if (player->status & PS_R_PAUSE) return 2;
         if (!player->avdemux_thread && !player->adecode_thread && !player->vdecode_thread) return 0;
@@ -1473,6 +1524,7 @@ void player_dump(void *ctx, char *str, int len, int page)
 
     // avio
     DUMP("use_avio: %d", player->use_avio);
+    DUMP("live    : %d (avsync_user %d)", player->live, player->avsync_user);
 
     // avudp 收流源：帧数 + 首帧各段耗时（sdp/key/io 相对 open）
     if (player->avudpsrc) {

@@ -69,7 +69,7 @@ struct FFRDPSRC {
     uint32_t key_drop_no_sdp;
 
     // 收包计数（排障用）
-    int64_t  rx_frames, rx_bytes, ctrl_rx, bad_frames, keyreq_tx, conn_lost;
+    int64_t  rx_frames, rx_bytes, ctrl_rx, bad_frames, keyreq_tx, ctrl_tx, conn_lost;
 
     // TLV 重装（只有 ffrdp 的回调线程碰它，不需要锁）
     uint8_t *rx_buf;
@@ -365,6 +365,28 @@ static int ffrdpsrc_send_keyreq(FFRDPSRC *s)
     return 0;
 }
 
+int ffrdpsrc_send_ctrl(FFRDPSRC *s, const void *payload, int len)
+{
+    uint8_t f[FFRDPAV_HDR_LEN + 64];
+    int     conn;
+
+    if (!s || !payload || len < 1 || len > 64) return -1;
+
+    pthread_mutex_lock(&s->lock);
+    conn = s->conn;
+    if ((s->flags & FLAG_CLOSED) || !s->ffrdp) conn = -1;
+    pthread_mutex_unlock(&s->lock);
+    if (conn < 0) return -1;
+
+    memset(f, 0, FFRDPAV_HDR_LEN);
+    f[0] = FFRDPAV_T_CTRL;
+    put_be32(f + 4, (uint32_t)len);
+    memcpy(f + FFRDPAV_HDR_LEN, payload, (size_t)len);
+    if (ffrdp_send(s->ffrdp, conn, (char*)f, FFRDPAV_HDR_LEN + len, 0) <= 0) return -1;
+    s->ctrl_tx++;
+    return 0;
+}
+
 static void* ffrdpsrc_key_thread(void *arg)
 {
     FFRDPSRC *s = (FFRDPSRC*)arg;
@@ -573,14 +595,14 @@ void ffrdpsrc_dump(FFRDPSRC *src, int page, char *str, int len)
     if (!src || !str || len <= 0) return;
     snprintf(str, (size_t)len,
              "ffrdp: a=%lld(%lld B) v=%lld(%lld B) drops=%lld io=%lld(%lld B)\n"
-             "ffrdp rx: %lld frames (%lld B), ctrl %lld, keyreq tx %lld, bad %lld, disconn %lld\n"
+             "ffrdp rx: %lld frames (%lld B), ctrl %lld, keyreq tx %lld, ctrl tx %lld, bad %lld, disconn %lld\n"
              "ffrdp lat: sdp %s, key %s, io %s, dropped(no sdp) %u, pre-sdp flush %u\n"
              "ffrdp lat2: first vid %s, first I %s\n",
              (long long)src->a_frames, (long long)src->a_bytes,
              (long long)src->v_frames, (long long)src->v_bytes,
              (long long)src->drops, (long long)src->io_reads, (long long)src->io_bytes,
              (long long)src->rx_frames, (long long)src->rx_bytes, (long long)src->ctrl_rx,
-             (long long)src->keyreq_tx, (long long)src->bad_frames, (long long)src->conn_lost,
+             (long long)src->keyreq_tx, (long long)src->ctrl_tx, (long long)src->bad_frames, (long long)src->conn_lost,
              ffrdpsrc_lat_str(s1, sizeof(s1), src->sdp_ms, src->open_ms, src->open_us),
              ffrdpsrc_lat_str(s2, sizeof(s2), src->key_ms, src->open_ms, src->open_us),
              ffrdpsrc_lat_str(s3, sizeof(s3), src->io_ms , src->open_ms, src->open_us),

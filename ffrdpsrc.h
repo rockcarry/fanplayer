@@ -36,6 +36,10 @@ extern "C" {
 #define FFRDPAV_T_CTRL  3
 
 #define FFRDPAV_CTRL_KEYREQ 1   // ctrl 子命令：要 IDR（客户端 → 服务端）
+#define FFRDPAV_CTRL_MOUSE  2   // ctrl 子命令：鼠标（payload = [2, int8 dx, int8 dy, u8 btns, int8 wheel]）
+#define FFRDPAV_CTRL_KEYBD  3   // ctrl 子命令：键盘（payload = [3, u8 vk, u8 scancode, u8 flags1, u8 flags2]）
+#define FFRDPAV_CTRL_MOUSE_LEN 5
+#define FFRDPAV_CTRL_KEYBD_LEN 5
 
 #define FFRDPAV_HDR_LEN     12
 #define FFRDPAV_MAX_PAYLOAD (4 * 1024 * 1024)
@@ -71,6 +75,10 @@ void      ffrdpsrc_close(FFRDPSRC **psrc);
 void ffrdpsrc_abort(FFRDPSRC *src);
 
 int  ffrdpsrc_avio_read_cb(void *opaque, uint8_t *buf, int size);
+
+// 发送一条 ctrl 载荷（payload[0] 为 FFRDPAV_CTRL_* 子命令，len ∈ [1, 64]）。
+// 线程安全；返回 0 成功，-1 未连接或发送失败。远程控制（鼠标/键盘）走这里。
+int  ffrdpsrc_send_ctrl(FFRDPSRC *src, const void *payload, int len);
 
 // 一行统计（帧数/字节/丢弃/队列积压/首帧各段时刻），给 UI 或日志用
 void ffrdpsrc_dump(FFRDPSRC *src, int page, char *str, int len);

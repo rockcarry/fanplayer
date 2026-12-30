@@ -49,6 +49,10 @@ void avudpsrc_abort(AVUDPSRC *src);
 
 int  avudpsrc_avio_read_cb(void *opaque, uint8_t *buf, int size);
 
+// 发送一条控制载荷（走 meta 流：payload[0] 为命令 1=KEYREQ / 2=MOUSE / 3=KEYBD，len ∈ [1, 64]）。
+// 线程安全；返回 0 成功，-1 未就绪或发送失败。仅单播 / p2p 有反向通道。
+int  avudpsrc_send_ctrl(AVUDPSRC *src, const void *payload, int len);
+
 // 一行统计（帧数/字节/丢弃/队列积压），给 UI 或日志用
 void avudpsrc_dump(AVUDPSRC *src, int page, char *str, int len);
 

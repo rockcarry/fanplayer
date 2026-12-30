@@ -124,13 +124,13 @@ void  player_dump(void *ctx, char *str, int len, int page);
 #define PLAYER_KEY_VIDEO_HEIGHT   ((char*)4)   // get only, get video height
 #define PLAYER_KEY_VERSION        "s_version"  // get only, get fanplayer version string
 #define PLAYER_KEY_URL            "s_url"      // set/get, url to play, note: url should be using utf-8 encoding, supported forms see "s_url 支持的形式" above
-#define PLAYER_KEY_STATE          "i_state"    // set/get, set: 0 - stop, 1 - start, 2 - pause, 4 - restart, get: 0 - stopped, 1 - running, 2 - paused
+#define PLAYER_KEY_STATE          "i_state"    // set/get, set: 0 - stop, 1 - start, 2 - pause, 4 - restart, get: 0 - stopped, 1 - running, 2 - paused; pause ignored for live stream
 #define PLAYER_KEY_RECFILE        "s_recfile"  // set/get, recording file name, set NULL to stop
 #define PLAYER_KEY_RECORDING      "i_recording"// get only, get is recording or not
 #define PLAYER_KEY_SPEED          "i_speed"    // set/get, playback speed [10, 300] %
 #define PLAYER_KEY_STRETCH        "i_stretch"  // set/get, video display stretch or letterbox
 #define PLAYER_KEY_SNAPSHOT       "s_snapshot" // set only, to take a snapshot, .jpg & .png file supported
-#define PLAYER_KEY_AVSYNC_MODE    "i_avts_sync_mode" // set/get, audio & video sync mode, 0 - auto, 1 - file mode, 2 - live mode without avts sync, 3 - live mode with avts sync
+#define PLAYER_KEY_AVSYNC_MODE    "i_avts_sync_mode" // set/get, audio & video sync mode, 0 - auto, 1 - file mode, 2 - live mode without avts sync, 3 - live mode with avts sync; live stream default = 2 when not set
 #define PLAYER_KEY_AUDIO_NPKT     "i_audio_buf_npkt" // set/get, audio packet buffer size
 #define PLAYER_KEY_VIDEO_NPKT     "i_video_buf_npkt" // set/get, video packet buffer size
 #define PLAYER_KEY_STEP           "i_step"           // set only, 1 - step forward one frame, -1 - step backward one frame (keeps paused)
@@ -142,6 +142,14 @@ void  player_dump(void *ctx, char *str, int len, int page);
 #define PLAYER_KEY_VIDEO_FPS      "i_video_fps"      // get only, get video frame rate (may be 0 if unknown)
 #define PLAYER_KEY_HWDEC          "s_hwdec"          // get only, get active hardware decoder name (empty string if software decoding)
 #define PLAYER_KEY_REDRAW         "i_redraw"         // set only, redraw last video frame (e.g. after window resize while paused)
+#define PLAYER_KEY_REMOTE_CTRL    "p_remote_ctrl"    // set only, send remote control payload (ffrdp/avudp ctrl): val = PLAYER_REMOTE_CTRL*
+#define PLAYER_KEY_LIVE           "i_live"           // get only, 1 = live stream (rtsp/rtmp/ffrdp/avudp), pause disabled, default avts sync mode 2
+
+// PLAYER_KEY_REMOTE_CTRL 的取值：data 指向控制载荷（payload[0] = 2 鼠标 / 3 键盘），len ∈ [1, 64]。
+typedef struct {
+    void *data;
+    int   len;
+} PLAYER_REMOTE_CTRL;
 
 #if defined(__cplusplus) || defined(c_plusplus)
 }

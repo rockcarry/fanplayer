@@ -63,7 +63,7 @@ struct AVUDPSRC {
     pthread_cond_t  cond;
 
     uint32_t a_pts, v_pts;
-    int64_t  a_frames, a_bytes, v_frames, v_bytes, drops, io_reads, io_bytes;
+    int64_t  a_frames, a_bytes, v_frames, v_bytes, drops, io_reads, io_bytes, ctrl_tx;
 
     // 首帧各段的到达时刻（ms，0 = 还没到）：open → sdp(meta) → 第一个关键帧进 muxer → avformat 读到首字节。
     // 出图慢的时候先看这三段，别在解码/渲染上瞎猜（dump 里打出来）。
@@ -677,6 +677,20 @@ fail:
     return NULL;
 }
 
+int avudpsrc_send_ctrl(AVUDPSRC *s, const void *payload, int len)
+{
+    void *avudp;
+
+    if (!s || !payload || len < 1 || len > 64) return -1;
+    pthread_mutex_lock(&s->lock);
+    avudp = (s->flags & FLAG_CLOSED) ? NULL : s->avudp;
+    pthread_mutex_unlock(&s->lock);
+    if (!avudp) return -1;
+    if (avudp_send(avudp, STREAM_META, 0, (void*)payload, len) != 0) return -1;
+    s->ctrl_tx++;
+    return 0;
+}
+
 void avudpsrc_abort(AVUDPSRC *s)
 {
     if (!s) return;
@@ -725,12 +739,13 @@ void avudpsrc_dump(AVUDPSRC *src, int page, char *str, int len)
     int  off;
     if (!src || !str || len <= 0) return;
     off = snprintf(str, (size_t)len,
-             "avudp: a=%lld(%lld B) v=%lld(%lld B) drops=%lld io=%lld(%lld B)\n"
+             "avudp: a=%lld(%lld B) v=%lld(%lld B) drops=%lld io=%lld(%lld B) ctrl tx=%lld\n"
              "avudp lat: sdp %s, key %s, io %s, dropped(no sdp) %u, pre-sdp flush %u\n"
              "avudp lat2: first vid %s, first I %s\n",
              (long long)src->a_frames, (long long)src->a_bytes,
              (long long)src->v_frames, (long long)src->v_bytes,
              (long long)src->drops, (long long)src->io_reads, (long long)src->io_bytes,
+             (long long)src->ctrl_tx,
              avudpsrc_lat_str(s1, sizeof(s1), src->sdp_ms, src->open_ms, src->open_us),
              avudpsrc_lat_str(s2, sizeof(s2), src->key_ms, src->open_ms, src->open_us),
              avudpsrc_lat_str(s3, sizeof(s3), src->io_ms , src->open_ms, src->open_us),
