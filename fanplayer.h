@@ -66,23 +66,24 @@ enum {
 };
 
 // init params: if NULL return NULL.
-// "i_use_avio         : ?\n"   using avio and indicate the avio buffer size. and you must implement PLAYER_AVIO_READ & PLAYER_AVIO_SEEK callback
-// "i_video_vwidth     : ?\n"   setup video width
-// "i_video_vheight    : ?\n"   setup video height
-// "i_video_frame_rate : ?\n"   setup video frame rate, if open camera or other video devices, we can set the resolution and frame rate
-// "i_video_stream_cur : ?\n"   setup video stream number, some video contain multi-stream audio and video, we can select which to playback
-// "i_audio_stream_cur : ?\n"   setup audio stream number
-// "i_init_timeout     : ?\n"   when playing live stream, to avoid blocked when init url, we can set this, in ms unit
-// "i_open_autoplay    : ?\n"   if you want auto play after set s_url, set this to 1
-// "i_auto_reconnect   : ?\n"   if playing live stream suggest to set this to 1, to enable auto reconnect
-// "i_rtsp_transport   : ?\n"   0 - auto, 1 - udp, 2 - tcp
-// "i_video_deinterlace: ?\n"   0 - disable, 1 - enable yadif deinterlace
-// "i_speed_type       : ?\n"   0 - speed by resample (pitch changes), 1 - sonic speed without pitch change
-// "i_volume           : ?\n"   software volume in dB, range [-30, +12], default 0
-// "i_render_queue     : ?\n"   video frame queue depth inside ffrender, range [1, 8], default 3
-// "s_hwdec_name       : ???\n" if you want to use hw decoding, please set this hwdec name, example: dxva2
-// "s_url              : ???\n" the url to play, note: url should be using utf-8 encoding
-// "ffp2p_dtoken       : ???\n" p2p 设备凭证（只对 avudponffp2p:// 有意义；也接受 s_dtoken:）
+// "i_use_avio          : ?\n"   using avio and indicate the avio buffer size. and you must implement PLAYER_AVIO_READ & PLAYER_AVIO_SEEK callback
+// "i_video_vwidth      : ?\n"   setup video width
+// "i_video_vheight     : ?\n"   setup video height
+// "i_video_frame_rate  : ?\n"   setup video frame rate, if open camera or other video devices, we can set the resolution and frame rate
+// "i_video_stream_cur  : ?\n"   setup video stream number, some video contain multi-stream audio and video, we can select which to playback
+// "i_audio_stream_cur  : ?\n"   setup audio stream number
+// "i_init_timeout      : ?\n"   when playing live stream, to avoid blocked when init url, we can set this, in ms unit
+// "i_open_autoplay     : ?\n"   if you want auto play after set s_url, set this to 1
+// "i_auto_reconnect    : ?\n"   if playing live stream suggest to set this to 1, to enable auto reconnect
+// "i_rtsp_transport    : ?\n"   0 - auto, 1 - udp, 2 - tcp
+// "i_video_deinterlace : ?\n"   0 - disable, 1 - enable yadif deinterlace
+// "i_speed_type        : ?\n"   0 - speed by resample (pitch changes), 1 - sonic speed without pitch change
+// "i_volume            : ?\n"   software volume in dB, range [-30, +12], default 0
+// "i_render_queue      : ?\n"   video frame queue depth inside ffrender, range [1, 8], default 3
+// "i_remote_mouse_speed: ?\n"   remote control mouse speed in percent, range [10, 500], default 65
+// "s_hwdec_name        : ???\n" if you want to use hw decoding, please set this hwdec name, example: dxva2
+// "s_url               : ???\n" the url to play, note: url should be using utf-8 encoding
+// "ffp2p_dtoken        : ???\n" p2p 设备凭证（只对 avudponffp2p:// 有意义；也接受 s_dtoken:）
 //
 // s_url 支持的形式：
 //   rtsp://、rtmp://、
@@ -144,6 +145,11 @@ void  player_dump(void *ctx, char *str, int len, int page);
 #define PLAYER_KEY_REDRAW         "i_redraw"         // set only, redraw last video frame (e.g. after window resize while paused)
 #define PLAYER_KEY_REMOTE_CTRL    "p_remote_ctrl"    // set only, send remote control payload (ffrdp/avudp ctrl): val = PLAYER_REMOTE_CTRL*
 #define PLAYER_KEY_LIVE           "i_live"           // get only, 1 = live stream (rtsp/rtmp/ffrdp/avudp), pause disabled, default avts sync mode 2
+
+#define PLAYER_REMOTE_MOUSE_SPEED_DEFAULT 65
+#define PLAYER_REMOTE_MOUSE_SPEED_MIN     10
+#define PLAYER_REMOTE_MOUSE_SPEED_MAX    500
+#define PLAYER_KEY_REMOTE_MOUSE_SPEED  "i_remote_mouse_speed" // set/get, remote control mouse speed in percent, range [10, 500], default 65
 
 // PLAYER_KEY_REMOTE_CTRL 的取值：data 指向控制载荷（payload[0] = 2 鼠标 / 3 键盘），len ∈ [1, 64]。
 typedef struct {

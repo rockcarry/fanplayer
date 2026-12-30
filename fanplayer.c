@@ -142,6 +142,9 @@ typedef struct {
     char  url[PATH_MAX]; // open url
     int   live;          // 1: live stream (rtsp/rtmp/ffrdp/avudp), pause disabled
     int   avsync_user;   // 1: i_avts_sync_mode explicitly set by user (do not override default for live)
+    int   remote_mouse_speed;  // w  远程控制鼠标速度百分比，默认 PLAYER_REMOTE_MOUSE_SPEED_DEFAULT
+    int   remote_mouse_rem_x;  // r  速度缩放余数（慢速时累积避免位移丢失）
+    int   remote_mouse_rem_y;
 
     // video deinterlace (yadif: buffer -> yadif -> buffersink)
     int               video_deinterlace; // w  0 - disable, 1 - enable
@@ -1238,6 +1241,15 @@ void* player_init(void *params, PFN_PLAYER_CB callback, void *cbctx)
     player->rtsp_transport   = atoi(parse_params(params, "i_rtsp_transport"   , strval, sizeof(strval)) ? strval : "0");
     player->use_avio         = atoi(parse_params(params, "i_use_avio"         , strval, sizeof(strval)) ? strval : "0");
     player->video_deinterlace= atoi(parse_params(params, "i_video_deinterlace", strval, sizeof(strval)) ? strval : "0");
+    player->remote_mouse_speed = PLAYER_REMOTE_MOUSE_SPEED_DEFAULT;
+    {
+        char *ms = parse_params(params, PLAYER_KEY_REMOTE_MOUSE_SPEED, strval, sizeof(strval));
+        if (ms) {
+            int v = atoi(ms);
+            if (v >= PLAYER_REMOTE_MOUSE_SPEED_MIN && v <= PLAYER_REMOTE_MOUSE_SPEED_MAX)
+                player->remote_mouse_speed = v;
+        }
+    }
     parse_params(params, "s_hwdec_name", player->hwdec_str, sizeof(player->hwdec_str));
 #ifdef WIN32
     // Windows 默认尝试 DXVA2 硬解；不支持时 init_stream 自动回退软件解码。
@@ -1365,15 +1377,45 @@ long player_set(void *ctx, char *key, void *val)
     } else if (strcmp(key, PLAYER_KEY_AVSYNC_MODE) == 0) {
         player->avsync_user = 1;
         return render_set(player->ffrender, key, val);
+    } else if (strcmp(key, PLAYER_KEY_REMOTE_MOUSE_SPEED) == 0) {
+        int v = (int)(intptr_t)val;
+        if (v < PLAYER_REMOTE_MOUSE_SPEED_MIN || v > PLAYER_REMOTE_MOUSE_SPEED_MAX) return -1;
+        pthread_mutex_lock(&player->player_lock);
+        player->remote_mouse_speed = v;
+        player->remote_mouse_rem_x = 0;
+        player->remote_mouse_rem_y = 0;
+        pthread_mutex_unlock(&player->player_lock);
     } else if (strcmp(key, PLAYER_KEY_REMOTE_CTRL) == 0) {
         PLAYER_REMOTE_CTRL *ctrl = (PLAYER_REMOTE_CTRL*)val;
         long ret = -1;
+        uint8_t buf[64];
+        const void *data;
+        int len;
         if (!ctrl || !ctrl->data || ctrl->len < 1 || ctrl->len > 64) return -1;
+        data = ctrl->data;
+        len  = ctrl->len;
         pthread_mutex_lock(&player->player_lock);
+        if (((const uint8_t*)data)[0] == 2 && len >= 3) {
+            /* 鼠标移动包 [2, int8 dx, int8 dy, ...] 按 speed 百分比缩放，余数累积 */
+            memcpy(buf, data, (size_t)len);
+            int dx = (int)(int8_t)buf[1];
+            int dy = (int)(int8_t)buf[2];
+            int sx = dx * player->remote_mouse_speed + player->remote_mouse_rem_x;
+            int sy = dy * player->remote_mouse_speed + player->remote_mouse_rem_y;
+            int ox = sx / 100;
+            int oy = sy / 100;
+            player->remote_mouse_rem_x = sx - ox * 100;
+            player->remote_mouse_rem_y = sy - oy * 100;
+            if (ox > 127) ox = 127; else if (ox < -127) ox = -127;
+            if (oy > 127) oy = 127; else if (oy < -127) oy = -127;
+            buf[1] = (uint8_t)(int8_t)ox;
+            buf[2] = (uint8_t)(int8_t)oy;
+            data = buf;
+        }
         if (player->ffrdpsrc)
-            ret = ffrdpsrc_send_ctrl((FFRDPSRC*)player->ffrdpsrc, ctrl->data, ctrl->len);
+            ret = ffrdpsrc_send_ctrl((FFRDPSRC*)player->ffrdpsrc, data, len);
         else if (player->avudpsrc)
-            ret = avudpsrc_send_ctrl((AVUDPSRC*)player->avudpsrc, ctrl->data, ctrl->len);
+            ret = avudpsrc_send_ctrl((AVUDPSRC*)player->avudpsrc, data, len);
         pthread_mutex_unlock(&player->player_lock);
         return ret;
     } else if (strcmp(key, PLAYER_KEY_RECFILE) == 0) {
@@ -1427,6 +1469,7 @@ long player_get(void *ctx, char *key, void *val)
     }
     if (strcmp(key, PLAYER_KEY_URL    ) == 0) return (long)player->url;
     if (strcmp(key, PLAYER_KEY_LIVE   ) == 0) return player->live ? 1 : 0;
+    if (strcmp(key, PLAYER_KEY_REMOTE_MOUSE_SPEED) == 0) return player->remote_mouse_speed;
     if (strcmp(key, PLAYER_KEY_STATE  ) == 0) {
         if (player->status & PS_R_PAUSE) return 2;
         if (!player->avdemux_thread && !player->adecode_thread && !player->vdecode_thread) return 0;
